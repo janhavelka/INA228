@@ -374,7 +374,9 @@ python scripts/generate_version.py sync
 
 The generator synchronizes `Version.h`, `idf_component.yml`, and Doxygen's
 project version from `library.json`. `check` verifies they agree and fails
-otherwise; PlatformIO also runs it as a pre-build script.
+otherwise. PlatformIO also runs it as `pre:` and `post:` extra scripts; the
+`post:` run adds the build time and commit to project sources only, so repeat
+builds reuse the compiled framework.
 
 Version 3 is a breaking release because configuration and cooperative-owner
 operation contracts were added and the default health policy changed to passive.

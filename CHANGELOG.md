@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
+- Stop recompiling the framework on every PlatformIO build: `generate_version.py`
+  also runs as a `post:` script and adds the build time and commit to project
+  sources only.
 
 ## [3.0.4] - 2026-09-12
 
