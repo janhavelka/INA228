@@ -139,6 +139,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.0.3] - 2026-08-04
 
+Includes earlier development work that had no separate published release.
+
+### Added
+
+**Validation**
+
+- Added native fake-bus regressions for idle-tick bus silence, hookless
+  synchronous jobs with a deferred trigger origin, and accumulator-reset
+  diagnostic cleanup, ambiguous trigger invalidation, legacy range-boundary
+  planning, and failed calibration/alert writes preserving committed cache
+  state while marking the affected hardware registers dirty.
+- Added standalone HIL parser regressions and strengthened CLI/ESP-IDF static
+  contracts to cover every published alias, strict parsing, raw-write
+  confirmation, exact cross-framework help parity, and embedded provenance.
+  The final local software evidence is recorded in
+  `docs/validation/validation-status.md`. A clean-commit targeted ESP32-S3 HIL
+  run and a dirty-worktree smoke confirmation of the CLI-output fix are
+  also recorded there as local, partial evidence; release-grade hardware
+  validation is not claimed.
+
 ### Changed
 
 - Consolidated duplicated conversion-wait, ADC-configuration, alert-bit,
@@ -159,6 +179,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   diagnostic CLI examples.
 - Migrated GitHub-owned CI actions to their Node.js 24 runtime majors after the
   v3.0.3 release-candidate run exposed Node.js 20 deprecation warnings.
+
+**Earlier development work**
+
+- Valid triggered `Config::mode` values can now be initialized and verified;
+  the cooperative instantaneous-sample job continues to require a shutdown or
+  continuous active base mode because it owns its one-shot trigger.
 
 ### Fixed
 
@@ -196,33 +222,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   truncating them, and its generated commit/status provenance refreshes before
   every incremental build.
 
-### Validation
-
-- Added native fake-bus regressions for idle-tick bus silence, hookless
-  synchronous jobs with a deferred trigger origin, and accumulator-reset
-  diagnostic cleanup, ambiguous trigger invalidation, legacy range-boundary
-  planning, and failed calibration/alert writes preserving committed cache
-  state while marking the affected hardware registers dirty.
-- Added standalone HIL parser regressions and strengthened CLI/ESP-IDF static
-  contracts to cover every published alias, strict parsing, raw-write
-  confirmation, exact cross-framework help parity, and embedded provenance.
-  The final local software evidence is recorded in
-  `docs/validation/validation-status.md`. A clean-commit targeted ESP32-S3 HIL
-  run and a dirty-worktree smoke confirmation of the CLI-output fix are
-  also recorded there as local, partial evidence; release-grade hardware
-  validation is not claimed.
-
-### Earlier development work
-
-Includes earlier development work that had no separate published release.
-
-#### Changed
-
-- Valid triggered `Config::mode` values can now be initialized and verified;
-  the cooperative instantaneous-sample job continues to require a shutdown or
-  continuous active base mode because it owns its one-shot trigger.
-
-#### Fixed
+**Earlier development work**
 
 - Cooperative sample, reset, and configured-trigger time origins are now
   established only after the successful blocking register write completes.
@@ -236,7 +236,7 @@ Includes earlier development work that had no separate published release.
 - Device wait durations, transfer budgets, retry behavior, and public APIs are
   unchanged.
 
-#### Validation
+**Earlier validation**
 
 - Native fake-bus regressions cover exact post-write boundaries for sample,
   reset, configured-trigger initialization/reinitialization, hookless anchoring,
@@ -277,7 +277,7 @@ Includes earlier development work that had no separate published release.
   reducing the representable current below the requested maximum; the documented
   15 mOhm/10 A example profile is covered by a native regression test.
 
-### Validation
+**Validation**
 
 - On 2026-07-31, native tests passed 101/101 and Arduino ESP32-S2/S3 builds
   passed with PIOArduino `55.03.311`, GCC `14.2.0`, and esptool `5.3.0`.
@@ -298,6 +298,19 @@ This breaking release adds a bounded, fixed-memory cooperative operation model
 for external I2C-owner tasks. The application remains responsible for the bus,
 serialization, transfer timeouts, operation deadlines, retries, health policy,
 and recovery.
+
+**Compatibility**
+
+- The release is major because configuration gained fixed-unit calibration,
+  deterministic alerts, revision, and health-policy contracts, and the
+  recommended lifecycle changes from synchronous `begin()`/`recover()` to
+  bind/start/poll/take.
+- Existing synchronous typed functionality remains available as bounded
+  convenience/diagnostic APIs. Legacy stepped helper names remain for source
+  compatibility but are not the recommended external-owner path.
+- No TunnelMonitor-node source or dependency pin is changed by this release.
+  Product calibration choice, private adapter integration, immutable exact pin,
+  and HIL remain external gates.
 
 ### Added
 
@@ -352,20 +365,7 @@ and recovery.
   synchronous convenience APIs, diagnostics, implemented behavior, build/native
   evidence, historical HIL, and external hardware-validation gates.
 
-### Compatibility
-
-- The release is major because configuration gained fixed-unit calibration,
-  deterministic alerts, revision, and health-policy contracts, and the
-  recommended lifecycle changes from synchronous `begin()`/`recover()` to
-  bind/start/poll/take.
-- Existing synchronous typed functionality remains available as bounded
-  convenience/diagnostic APIs. Legacy stepped helper names remain for source
-  compatibility but are not the recommended external-owner path.
-- No TunnelMonitor-node source or dependency pin is changed by this release.
-  Product calibration choice, private adapter integration, immutable exact pin,
-  and HIL remain external gates.
-
-### Validation
+**Validation**
 
 - Native fake-bus tests inject failures at every distinct cooperative transfer
   phase, including verification, reset, and accumulator reset; they also cover
@@ -389,6 +389,7 @@ explicit semantic errors instead of silently returning stale or invalid
 converted values.
 
 ### Added
+
 - Hardware validation matrix template documenting required board, shunt,
   equipment, framework, command, evidence-path, and pass/fail fields. All
   initial hardware rows are marked `NOT RUN` until dated logs are checked in.
@@ -416,6 +417,7 @@ converted values.
   the fixed-step cached config/calibration replay job.
 
 ### Changed
+
 - `DIAG_ALRT` handling now separates cached alert configuration from
   destructive live status reads, preserves evidence observed by internal
   conversion polling, and documents status-clearing public reads.
@@ -449,6 +451,7 @@ converted values.
   and operator notes. All hardware rows remain `NOT RUN`.
 
 ### Removed
+
 - Deleted implicit copy and move operations for `INA228::INA228`; keep driver
   instances stable and pass them by pointer or reference.
 - Removed internal process artifacts and generated raw extraction archives from
@@ -456,7 +459,8 @@ converted values.
   `docs/validation/`, `docs/integration/`, compact reference notes, and source
   PDFs.
 
-### Validation
+**Validation**
+
 - Local native tests pass with 138/138 tests on this release checkout.
 - Local PlatformIO Arduino builds pass for `esp32s2dev` and `esp32s3dev`.
 - GitHub Actions is configured for pure ESP-IDF ESP32-S2/S3 builds, but current
