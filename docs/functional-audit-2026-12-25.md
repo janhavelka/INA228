@@ -14,23 +14,27 @@ Compiled the unmodified driver with g++ in C++17 mode against a focused probe us
 
 ## 1. Rounded calibration plan accepts an unrepresentable maximum current
 
+**Medium severity.** The host recheck accepted the plan at 1 mA despite a computed 0.79999847 mA positive limit. This affects range validation for some quantized plans. Actual clipping was not measured.
+
 [`src/INA228.cpp:394-440`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L394-L440) · [`src/INA228.cpp:601-610`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L601-L610) · [`include/INA228/Config.h:113-124`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/include/INA228/Config.h#L113-L124)
 
 **Reproduction** Call calculateCalibration in EXPLICIT_CURRENT_LSB mode with shuntMicroOhms 50000, maxCurrentMilliAmps 1, currentLsbNanoAmps 2, MV_163_84 and allowUnsafePlan false.
 
-**Observed behavior** The function returns success with SHUNT_CAL 1 and reports that 1 mA is representable. Its actual programmed scale is about 1.526 nA per code, so the positive 20-bit CURRENT limit corresponds to only 0.799998 mA. Rounding the effective LSB to 2 nA before checking capacity falsely passes the required current limit. Binding then programs the accepted plan and scales measurements using the unrounded effective value.
+**Observed behavior** The function returns success with SHUNT_CAL 1 and reports that 1 mA is representable. Its actual programmed scale is about 1.526 nA per code, so the positive 20-bit CURRENT limit corresponds to only 0.799998 mA. Rounding the effective LSB to 2 nA before checking capacity falsely passes the required current limit. The driver uses the unrounded effective scale from `_plannedCurrentLsbAmps()` for conversion.
 
 **Recommended fix** Calculate the representable maximum and the exceedance flag from the actual SHUNT_CAL scale before rounding display fields. Preserve rejection of insufficient capacity unless allowUnsafePlan is true.
 
 **Regression test** Assert that the example plan is rejected without the opt-in and reports maxCurrentExceedsCurrentRegister true with the opt-in. Assert the reported capacity agrees with the actual programmed scale.
 
-## 2. Reading a raw sample makes a wrapped accumulator appear valid again
+## 2. After a raw read clears overflow flags, scalar reads can accept wrapped totals
+
+**Medium severity.** A host test observed two invalid raw totals followed by two successful scalar reads. An application relying on the scalar results alone can mistake wrapped values for full totals. The diagnostic history still records the overflow.
 
 [`src/INA228.cpp:1748-1768`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L1748-L1768) · [`src/INA228.cpp:1971-1986`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L1971-L1986) · [`src/INA228.cpp:2001-2016`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L2001-L2016) · [`src/INA228.cpp:2898-2917`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L2898-L2917) · [`src/INA228.cpp:3151-3164`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/src/INA228.cpp#L3151-L3164) · [`docs/reference/ina228-device-reference.md:188-189`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/docs/reference/ina228-device-reference.md#L188-L189) · [`test/test_basic.cpp:302-313`](https://github.com/janhavelka/INA228/blob/cc157b099e2b976844f005f5b711823960893127/test/test_basic.cpp#L302-L313)
 
 **Reproduction** Initialize calibrated continuous mode, verify resetAccumulators, let ENERGY and CHARGE overflow, then call readRawSample followed by readEnergy and readCharge.
 
-**Observed behavior** The raw sample correctly identifies both wrapped values as invalid, but the accumulator reads clear the hardware overflow flags. Subsequent converted reads inspect only fresh DIAG_ALRT and the unchanged epoch and return success for the truncated totals, even though the preserved snapshot still contains both overflow flags. The cumulative readings cannot recover the lost wraps.
+**Observed behavior** The raw sample correctly identifies both wrapped values as invalid, but the accumulator reads clear the hardware overflow flags. Subsequent converted reads inspect only fresh DIAG_ALRT and the unchanged epoch and return success for the truncated totals, even though the preserved snapshot still contains both overflow flags. The scalar readings alone cannot establish the total since reset after a wrap.
 
 **Recommended fix** Invalidate each affected accumulator for the current accumulation epoch when overflow is observed, independent of diagnostic-history acknowledgement. Clear that validity state only after a verified accumulator reset. Apply the same validity check to scalar and aggregate reads.
 
