@@ -85,7 +85,9 @@ members.
 - `DIAG_ALRT.MEMSTAT` reports nonvolatile trim memory health.
 - Power-on reset loads documented register defaults.
 - Software reset uses `CONFIG.RST`; the bit self-clears after reset.
-- Accumulator reset uses `CONFIG.RSTACC` and clears only `ENERGY` and `CHARGE`.
+- `CONFIG.RSTACC` zeroes `ENERGY` and `CHARGE` and clears `MATHOF`
+  (SLYS021A Tables 7-5 and 7-16). The driver verifies that `RSTACC` reads
+  back clear before it accepts a new accumulation epoch.
 - `DIAG_ALRT` is status-sensitive and can clear evidence when read.
 - `DIAG_ALRT.MEMSTAT=1` means nonvolatile memory status is healthy.
 
@@ -224,9 +226,9 @@ addresses.
 - Avoid read-modify-write on `DIAG_ALRT`; write cached alert configuration bits
   deliberately and read live status only through documented APIs.
 - A triggered conversion or a change to range, calibration, conversion
-  mode/timing, or temperature compensation creates a new accumulation epoch.
-  Energy/charge conversion remains invalid until a verified accumulator-reset
-  sequence establishes coherent scale and mode assumptions.
+  mode/timing, or temperature compensation invalidates the accumulation epoch.
+  Raw counts remain available for diagnosis. Valid totals require calibration,
+  a compatible continuous mode and a verified accumulator reset.
 - In a valid epoch, every successful diagnostic capture, including during
   configuration verification, records observed `ENERGYOF` and `CHARGEOF`
   independently. Reading an accumulator clears its hardware bit (SLYS021A

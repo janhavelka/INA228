@@ -2202,6 +2202,25 @@ void test_read_raw_sample_uses_unsigned_vbus_and_energy() {
   TEST_ASSERT_EQUAL_UINT64(0xFFFFFFFFFFULL, raw.energy);
 }
 
+void test_raw_accumulators_require_calibration_even_after_verified_reset() {
+  FakeBus bus;
+  bus.autoClearAccumulatorReset = true;
+  INA228::INA228 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  bus.reg40[cmd::REG_ENERGY] = 50;
+  bus.reg40[cmd::REG_CHARGE] = 40;
+  clearReadHistory(bus);
+  RawSample raw{};
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  TEST_ASSERT_EQUAL_UINT32(8, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, raw.diagAlertRaw);
+  TEST_ASSERT_EQUAL_UINT64(50, raw.energy);
+  TEST_ASSERT_EQUAL_INT64(40, raw.charge);
+  TEST_ASSERT_FALSE(raw.energyValid);
+  TEST_ASSERT_FALSE(raw.chargeValid);
+}
+
 void test_read_integer_sample_uses_fixed_units_without_accumulators() {
   FakeBus bus;
   INA228::INA228 dev;
@@ -4393,7 +4412,9 @@ void test_triggered_sample_sequence_wait_budget_and_atomic_result() {
                           static_cast<uint8_t>(bus.transferHistory[2].kind));
   TEST_ASSERT_EQUAL_HEX8(cmd::REG_ADC_CONFIG, bus.transferHistory[2].reg);
 
-  bus.diagAlrt = cmd::DIAG_MEMSTAT | cmd::DIAG_CNVRF;
+  constexpr uint16_t diag = cmd::DIAG_MEMSTAT | cmd::DIAG_CNVRF |
+                            cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF;
+  bus.diagAlrt = diag;
   const uint32_t beforeWait = bus.readCalls + bus.writeCalls;
   TEST_ASSERT_TRUE(dev.pollJob(preWriteMs + waitMs, 1).inProgress());
   TEST_ASSERT_EQUAL_UINT32(beforeWait, bus.readCalls + bus.writeCalls);
@@ -4441,8 +4462,9 @@ void test_triggered_sample_sequence_wait_budget_and_atomic_result() {
   TEST_ASSERT_FALSE(sample.raw.energyValid);
   TEST_ASSERT_FALSE(sample.raw.chargeValid);
   TEST_ASSERT_TRUE(sample.raw.diagAlertValid);
-  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | cmd::DIAG_CNVRF,
-                          sample.raw.diagAlertRaw);
+  TEST_ASSERT_EQUAL_HEX16(diag, sample.raw.diagAlertRaw);
+  TEST_ASSERT_TRUE(sample.raw.energyOverflow);
+  TEST_ASSERT_TRUE(sample.raw.chargeOverflow);
   TEST_ASSERT_EQUAL_INT32(97200, sample.values.shuntMicrovolts);
   TEST_ASSERT_EQUAL_UINT32(48000u, sample.values.busMillivolts);
   TEST_ASSERT_EQUAL_INT32(25000, sample.values.dieTemperatureMilliC);
@@ -4932,17 +4954,21 @@ static void checkConvertedAccumulators(INA228::INA228& dev, FakeBus& bus,
   double energy = -1.0;
   double charge = -2.0;
   const Status es = dev.readEnergy(energy);
-  const Status cs = dev.readCharge(charge);
+  TEST_ASSERT_EQUAL_UINT32(1 + energyValid, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_DIAG_ALRT, bus.readHistory[0]);
+  if (energyValid) TEST_ASSERT_EQUAL_HEX8(cmd::REG_ENERGY, bus.readHistory[1]);
   TEST_ASSERT_TRUE(es.is(energyValid ? Err::OK : Err::ACCUMULATION_OVERFLOW));
-  TEST_ASSERT_TRUE(cs.is(chargeValid ? Err::OK : Err::ACCUMULATION_OVERFLOW));
   TEST_ASSERT_TRUE(energyValid ? energy > 0.0 : energy == -1.0);
-  TEST_ASSERT_TRUE(chargeValid ? charge > 0.0 : charge == -2.0);
   if (!energyValid) TEST_ASSERT_BITS_HIGH(cmd::DIAG_ENERGYOF, es.detail);
+
+  clearReadHistory(bus);
+  const Status cs = dev.readCharge(charge);
+  TEST_ASSERT_EQUAL_UINT32(1 + chargeValid, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_DIAG_ALRT, bus.readHistory[0]);
+  if (chargeValid) TEST_ASSERT_EQUAL_HEX8(cmd::REG_CHARGE, bus.readHistory[1]);
+  TEST_ASSERT_TRUE(cs.is(chargeValid ? Err::OK : Err::ACCUMULATION_OVERFLOW));
+  TEST_ASSERT_TRUE(chargeValid ? charge > 0.0 : charge == -2.0);
   if (!chargeValid) TEST_ASSERT_BITS_HIGH(cmd::DIAG_CHARGEOF, cs.detail);
-  TEST_ASSERT_EQUAL_UINT32(2 + energyValid + chargeValid, bus.readHistoryCount);
-  TEST_ASSERT_EQUAL_UINT8(2, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
-  TEST_ASSERT_EQUAL(energyValid, wasRegisterRead(bus, cmd::REG_ENERGY));
-  TEST_ASSERT_EQUAL(chargeValid, wasRegisterRead(bus, cmd::REG_CHARGE));
 
   clearReadHistory(bus);
   Measurement m{};
@@ -4981,6 +5007,26 @@ static void checkRawAccumulators(INA228::INA228& dev, FakeBus& bus,
   TEST_ASSERT_EQUAL((observed & cmd::DIAG_ENERGYOF) == 0, raw.energyValid);
   TEST_ASSERT_EQUAL((observed & cmd::DIAG_CHARGEOF) == 0, raw.chargeValid);
   TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, bus.diagAlrt);
+}
+
+void test_measurement_reports_live_overflow_before_first_accumulator_reset() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeCooperativeConfig(bus)).ok());
+  loadPositiveMeasurementRegisters(bus);
+  bus.diagAlrt = cmd::DIAG_MEMSTAT | cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF;
+  clearReadHistory(bus);
+  Measurement m{};
+  TEST_ASSERT_TRUE(dev.readMeasurement(m).ok());
+  TEST_ASSERT_EQUAL_UINT32(6, bus.readHistoryCount);
+  TEST_ASSERT_FALSE(wasRegisterRead(bus, cmd::REG_ENERGY));
+  TEST_ASSERT_FALSE(wasRegisterRead(bus, cmd::REG_CHARGE));
+  TEST_ASSERT_TRUE(m.currentA > 0.0f && m.powerW > 0.0f);
+  TEST_ASSERT_TRUE(m.diagAlertValid);
+  TEST_ASSERT_EQUAL_HEX16(bus.diagAlrt, m.diagAlertRaw);
+  TEST_ASSERT_TRUE(m.energyOverflow && m.chargeOverflow);
+  TEST_ASSERT_FALSE(m.energyValid);
+  TEST_ASSERT_FALSE(m.chargeValid);
 }
 
 void test_accumulator_overflow_survives_raw_reads_in_either_order() {
@@ -5060,19 +5106,29 @@ void test_accumulator_overflow_captured_during_configuration_verification() {
   bus.diagAlrt |= cmd::DIAG_ENERGYOF;
   uint32_t id = 0;
   TEST_ASSERT_TRUE(dev.startVerifyConfiguration(1, id).ok());
+  // The job reads DIAG_ALRT once after identity and once during readback.
+  TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 3).inProgress());
+  DiagnosticEvents events{};
+  TEST_ASSERT_TRUE(dev.getDiagnosticEvents(events).ok());
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | cmd::DIAG_ENERGYOF, events.latestRaw);
+  bus.diagAlrt |= cmd::DIAG_CHARGEOF;
   TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
   JobResult result{};
   TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_EQUAL_UINT16(8, result.job.transfersCompleted);
   uint64_t value = 0;
   clearReadHistory(bus);
   TEST_ASSERT_TRUE(dev.readRegister40(cmd::REG_ENERGY, value).ok());
   TEST_ASSERT_EQUAL_UINT32(1, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | cmd::DIAG_CHARGEOF, bus.diagAlrt);
+  TEST_ASSERT_TRUE(dev.readRegister40(cmd::REG_CHARGE, value).ok());
+  TEST_ASSERT_EQUAL_UINT32(2, bus.readHistoryCount);
   TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, bus.diagAlrt);
-  // Verifying again with a clear live bit must not restore the total.
+  // Verifying again with clear live bits must not restore either total.
   TEST_ASSERT_TRUE(dev.startVerifyConfiguration(2, id).ok());
   TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
   TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
-  checkConvertedAccumulators(dev, bus, cmd::DIAG_ENERGYOF, 0);
+  checkConvertedAccumulators(dev, bus, cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF, 0);
 }
 
 void test_accumulator_overflow_survives_destructive_transfer_failure() {
@@ -5119,6 +5175,27 @@ void test_accumulator_overflow_preserves_transport_math_and_mode_precedence() {
   TEST_ASSERT_TRUE(dev.readCharge(value).is(Err::MATH_OVERFLOW));
   TEST_ASSERT_TRUE(value == -1.0);
   TEST_ASSERT_FALSE(wasRegisterRead(bus, cmd::REG_CHARGE));
+}
+
+void test_stuck_accumulator_reset_preserves_wrap_evidence_and_requires_resync() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus);
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  double energy = -1.0;
+  TEST_ASSERT_TRUE(dev.readEnergy(energy).is(Err::ACCUMULATION_OVERFLOW));
+
+  bus.autoClearAccumulatorReset = false;
+  const uint32_t before = bus.readCalls + bus.writeCalls;
+  TEST_ASSERT_TRUE(dev.resetAccumulators().is(Err::CONFIG_MISMATCH));
+  TEST_ASSERT_EQUAL_UINT32(before + 2, bus.readCalls + bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+  DiagAlertSnapshot snapshot{};
+  TEST_ASSERT_TRUE(dev.getDiagAlertSnapshot(snapshot).ok());
+  TEST_ASSERT_BITS_HIGH(cmd::DIAG_ENERGYOF, snapshot.raw);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_TRUE(dev.readEnergy(energy).is(Err::ACCUMULATION_INVALID));
+  TEST_ASSERT_TRUE(energy == -1.0);
 }
 
 void test_accumulator_overflow_reset_timeout_requires_recovery_and_new_epoch() {
@@ -5585,6 +5662,9 @@ void test_retained_configuration_setters_preserve_success_and_failure_contracts(
     TEST_ASSERT_EQUAL_HEX16(oldConfig, bus.reg16[cmd::REG_CONFIG]);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(AdcRange::MV_163_84),
                             static_cast<uint8_t>(dev.getConfig().adcRange));
+    double energy = -1.0;
+    TEST_ASSERT_TRUE(dev.readEnergy(energy).is(Err::HARDWARE_STATE_UNKNOWN));
+    TEST_ASSERT_EQUAL_UINT32(3u, bus.transferHistoryCount);
     SettingsSnapshot settings{};
     TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
     TEST_ASSERT_TRUE(settings.hardwareDirty);
@@ -6029,6 +6109,7 @@ int main() {
   RUN_TEST(test_uncalibrated_current_power_energy_charge_fail_without_i2c);
   RUN_TEST(test_diag_alert_surfaces_and_preserves_accumulator_overflow_flags);
   RUN_TEST(test_read_raw_sample_uses_unsigned_vbus_and_energy);
+  RUN_TEST(test_raw_accumulators_require_calibration_even_after_verified_reset);
   RUN_TEST(test_read_integer_sample_uses_fixed_units_without_accumulators);
   RUN_TEST(test_convert_raw_sample_uses_fixed_units_without_i2c);
   RUN_TEST(test_integer_sample_requires_calibration_and_preserves_output);
@@ -6095,11 +6176,13 @@ int main() {
   RUN_TEST(test_active_job_excludes_other_hardware_apis_but_allows_cache_access);
   RUN_TEST(test_invalidate_and_configuration_guard_require_verified_reappearance);
   RUN_TEST(test_diagnostic_event_acknowledgement_and_caller_timestamps_are_deterministic);
+  RUN_TEST(test_measurement_reports_live_overflow_before_first_accumulator_reset);
   RUN_TEST(test_accumulator_overflow_survives_raw_reads_in_either_order);
   RUN_TEST(test_accumulator_overflow_is_independent_of_acknowledgement_and_history);
   RUN_TEST(test_accumulator_overflow_captured_during_configuration_verification);
   RUN_TEST(test_accumulator_overflow_survives_destructive_transfer_failure);
   RUN_TEST(test_accumulator_overflow_preserves_transport_math_and_mode_precedence);
+  RUN_TEST(test_stuck_accumulator_reset_preserves_wrap_evidence_and_requires_resync);
   RUN_TEST(test_accumulator_overflow_reset_timeout_requires_recovery_and_new_epoch);
   RUN_TEST(test_accumulator_epoch_requires_verified_reset_after_each_generation);
   RUN_TEST(test_accumulator_reset_clears_obsolete_snapshot_evidence);

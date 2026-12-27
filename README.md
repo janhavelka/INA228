@@ -239,9 +239,10 @@ obsolete snapshot bits while retaining unacknowledged event history.
 
 Always check `energyValid` and `chargeValid` on aggregate reads.
 `readMeasurement()` skips known wrapped totals. `readRawSample()` still
-returns the raw counts and can clear the hardware flags. Both calls report
-the overflow bits seen in that sample, so a clear bit can accompany an
-invalid total. A wrap can escape detection between I²C transfers or when
+returns the raw counts and can clear the hardware flags. Without calibration
+both raw totals are invalid. Both calls report the overflow bits seen in
+that sample, even when neither total is eligible. A clear bit can accompany
+an invalid total. A wrap can escape detection between I²C transfers or when
 `readRegister40()` clears a flag before the driver observes it.
 
 ## Identity and diagnostics

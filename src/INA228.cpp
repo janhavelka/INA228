@@ -331,6 +331,16 @@ static void parseDiagAlert(uint16_t raw, DiagAlert& out) {
   out.memstat   = (raw & cmd::DIAG_MEMSTAT) != 0;
 }
 
+// Measurement and RawSample report the live read, independent of epoch validity.
+template <typename Sample>
+void setSampleDiagnostics(Sample& sample, uint16_t diag) {
+  sample.diagAlertValid = true;
+  sample.diagAlertRaw = diag;
+  sample.energyOverflow = (diag & cmd::DIAG_ENERGYOF) != 0;
+  sample.chargeOverflow = (diag & cmd::DIAG_CHARGEOF) != 0;
+  sample.mathOverflow = (diag & cmd::DIAG_MATHOF) != 0;
+}
+
 static Status mapPresenceReadFailure(const Status& st, const char* message) {
   if (st.code == Err::I2C_NACK_ADDR) {
     return Status::Error(Err::DEVICE_NOT_FOUND, message, st.detail);
@@ -1234,11 +1244,8 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       st = readReg16(cmd::REG_DIAG_ALRT, raw16);
       if (!st.ok()) return _failJob(st, true, nowMs);
       _captureDiagAlert(raw16, nowMs);
-      _sampleScratch.raw.diagAlertValid = true;
-      _sampleScratch.raw.diagAlertRaw = raw16;
-      _sampleScratch.raw.mathOverflow = (raw16 & cmd::DIAG_MATHOF) != 0;
+      setSampleDiagnostics(_sampleScratch.raw, raw16);
       _sampleScratch.diagnostics = _diagnosticEvents;
-      _sampleScratch.diagnostics.latestRaw = raw16;
       _sampleScratch.capturedAtMs = nowMs;
       if ((raw16 & cmd::DIAG_MEMSTAT) == 0) {
         _jobDeferredStatus = Status::Error(
@@ -1644,6 +1651,7 @@ Status INA228::readMeasurement(Measurement& out) {
   if (!st.ok()) return st;
 
   Measurement result{};
+  setSampleDiagnostics(result, diag);
 
   // Read shunt voltage (24-bit)
   uint32_t raw24 = 0;
@@ -1686,35 +1694,23 @@ Status INA228::readMeasurement(Measurement& out) {
                          "Power conversion overflow");
   if (!st.ok()) return st;
 
-  const bool energyCandidate = _ensureEnergyAccumulatorReadable().ok();
-  const bool chargeCandidate = _ensureChargeAccumulatorReadable().ok();
-  if (energyCandidate || chargeCandidate) {
-    result.diagAlertValid = true;
-    result.diagAlertRaw = diag;
-    result.energyOverflow = (diag & cmd::DIAG_ENERGYOF) != 0;
-    result.chargeOverflow = (diag & cmd::DIAG_CHARGEOF) != 0;
-    result.mathOverflow = (diag & cmd::DIAG_MATHOF) != 0;
+  uint64_t raw40 = 0;
+  if (_ensureEnergyAccumulatorReadable().ok() &&
+      _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF).ok()) {
+    st = readReg40(cmd::REG_ENERGY, raw40);
+    if (!st.ok()) return st;
+    result.energyJ = cmd::ENERGY_COEFF * cmd::POWER_COEFF *
+                     static_cast<double>(_currentLsb) * static_cast<double>(raw40);
+    result.energyValid = true;
+  }
 
-    if (energyCandidate && _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF).ok()) {
-      // Read energy (40-bit, unsigned)
-      uint64_t raw40 = 0;
-      st = readReg40(cmd::REG_ENERGY, raw40);
-      if (!st.ok()) return st;
-      result.energyJ = cmd::ENERGY_COEFF * cmd::POWER_COEFF *
-                       static_cast<double>(_currentLsb) * static_cast<double>(raw40);
-      result.energyValid = true;
-    }
-
-    if (chargeCandidate && _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF).ok()) {
-      // Read charge (40-bit, signed)
-      uint64_t raw40 = 0;
-      st = readReg40(cmd::REG_CHARGE, raw40);
-      if (!st.ok()) return st;
-      int64_t chargeSigned = _signExtend40(raw40);
-      result.chargeC = static_cast<double>(_currentLsb) *
-                       static_cast<double>(chargeSigned);
-      result.chargeValid = true;
-    }
+  if (_ensureChargeAccumulatorReadable().ok() &&
+      _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF).ok()) {
+    st = readReg40(cmd::REG_CHARGE, raw40);
+    if (!st.ok()) return st;
+    result.chargeC = static_cast<double>(_currentLsb) *
+                     static_cast<double>(_signExtend40(raw40));
+    result.chargeValid = true;
   }
 
   out = result;
@@ -1754,23 +1750,20 @@ Status INA228::readRawSample(RawSample& out) {
   uint16_t diag = 0;
   st = _readDiagAlertTracked(diag);
   if (!st.ok()) return st;
-  result.diagAlertValid = true;
-  result.diagAlertRaw = diag;
-  result.energyOverflow = (diag & cmd::DIAG_ENERGYOF) != 0;
-  result.chargeOverflow = (diag & cmd::DIAG_CHARGEOF) != 0;
-  result.mathOverflow = (diag & cmd::DIAG_MATHOF) != 0;
+  setSampleDiagnostics(result, diag);
 
+  const bool calibrated = _ensureCalibrated().ok();
   uint64_t raw40 = 0;
   st = readReg40(cmd::REG_ENERGY, raw40);
   if (!st.ok()) return st;
   result.energy = raw40;
-  result.energyValid = _ensureEnergyAccumulatorReadable().ok() &&
+  result.energyValid = calibrated && _ensureEnergyAccumulatorReadable().ok() &&
                        _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF).ok();
 
   st = readReg40(cmd::REG_CHARGE, raw40);
   if (!st.ok()) return st;
   result.charge = _signExtend40(raw40);
-  result.chargeValid = _ensureChargeAccumulatorReadable().ok() &&
+  result.chargeValid = calibrated && _ensureChargeAccumulatorReadable().ok() &&
                        _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF).ok();
 
   out = result;
@@ -1820,8 +1813,7 @@ Status INA228::readIntegerSample(IntegerSample& out) {
   if (!st.ok()) return st;
 
   RawSample raw{};
-  raw.diagAlertValid = true;
-  raw.diagAlertRaw = diag;
+  setSampleDiagnostics(raw, diag);
 
   uint32_t raw24 = 0;
   st = readReg24(cmd::REG_VSHUNT, raw24);

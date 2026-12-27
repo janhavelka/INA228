@@ -66,7 +66,7 @@ it is required.
 | `version` / `ver` | Print firmware, framework, library version, commit, and source-tree status. |
 | `scan` | Scan the I2C bus and probe addresses `0x40`-`0x4F` for INA228 identities. The INA228 identity pass reads `DIAG_ALRT`/`MEMSTAT`. |
 | `scanina` | Probe INA228 identities and read `DIAG_ALRT`/`MEMSTAT`. This consumes status-sensitive evidence. |
-| `read` | Read converted measurements, accumulator-validity flags, overflow flags, and the preserved diagnostic snapshot. |
+| `read` | Read converted measurements, accumulator-validity flags, overflow flags, and the live `DIAG_ALRT` value. |
 | `raw` | Read the raw measurement registers with accumulator-validity and overflow flags. See [status-sensitive reads](#status-sensitive-and-raw-access). |
 | `integer` / `int` | Run one bounded cooperative instantaneous sample and print fixed-unit integer results. |
 | `diagsnap` | Print the cached `DIAG_ALRT` snapshot without performing I2C. |
@@ -192,9 +192,10 @@ The following operations therefore need deliberate use:
   query forms read `DIAG_ALRT` and can clear live hardware flags.
 - `reg16 0x0B` is the raw form of the same destructive read. Other arbitrary
   register reads must still use the width defined by the datasheet.
-- `read` and `raw` intentionally capture `DIAG_ALRT` before reading the
-  accumulators. The consumed value is returned with the sample and retained in
-  the driver's cache; `diagsnap` retrieves that cache without another I2C read.
+- `read` and `raw` show the live `DIAG_ALRT` bits captured before any
+  accumulator reads, even when both totals are invalid. `diagsnap` retrieves
+  the driver's merged evidence without another I2C read and can show older
+  overflow bits.
 - `current`, `power`, `energy`, and `charge` consume a diagnostic snapshot to
   validate math/overflow state. `ready`, `ready_step`, `timing`, `integer`, and
   `sample_step` can also read `DIAG_ALRT` while checking readiness or producing

@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Converted and triggered samples now report live overflow flags even when
+  neither accumulator is read. Raw samples keep both totals invalid without
+  calibration.
 - Fixed-unit calibration now checks the positive CURRENT limit at the
   programmed `SHUNT_CAL` scale. Rounding the effective LSB to whole nA
   previously accepted some undersized plans and rejected some valid ones.

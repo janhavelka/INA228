@@ -578,9 +578,9 @@ public:
   /// reported only when their validity flags are true. After observing a wrap,
   /// the driver skips that register and keeps its validity flag false until
   /// verified accumulator reset. The other channels remain available subject
-  /// to their own checks. This call preserves DIAG_ALRT evidence
-  /// before accumulator reads, but those status-sensitive reads may still clear
-  /// hardware flags according to the datasheet.
+  /// to their own checks. A successful sample reports the live DIAG_ALRT
+  /// bits even when neither accumulator is eligible. Reading an accumulator
+  /// can clear its hardware overflow flag.
   /// @note DIAG_ALRT.MATHOF is not cleared by reading DIAG_ALRT. A
   /// MATH_OVERFLOW result remains latched until another triggered conversion or
   /// resetAccumulators() clears it.
@@ -596,7 +596,8 @@ public:
   /// MEASUREMENT_NOT_READY and leaves @p out unchanged. ENERGY and CHARGE
   /// register values are accompanied by validity and overflow flags because
   /// accumulator reads can clear overflow evidence. This diagnostic/raw call
-  /// preserves DIAG_ALRT and reads both raw accumulators even after overflow.
+  /// preserves DIAG_ALRT and reads both raw accumulators even after overflow
+  /// or without calibration. Both validity flags are false without calibration.
   /// A clear overflow flag describes this sample only. An earlier observed
   /// wrap keeps the affected validity flag false until verified accumulator
   /// reset. A wrap between diagnostic and register reads can go undetected.
@@ -846,12 +847,11 @@ public:
 
   /// Set shunt ADC range.
   ///
-  /// The driver precomputes the matching SHUNT_CAL/currentLsb contract before
-  /// changing CONFIG. If the follow-up SHUNT_CAL write fails, CONFIG is rolled
-  /// back. The failed write still leaves conservative dirty evidence, so
-  /// converted current/power/energy/charge APIs return Err::HARDWARE_DIRTY
-  /// until recover() successfully replays config. If rollback also fails,
-  /// CONFIG is marked dirty too.
+  /// The driver validates the new calibration before I2C. A rejected plan
+  /// leaves the range, scale and accumulator epoch unchanged. If the
+  /// SHUNT_CAL write fails, the driver attempts to roll back CONFIG. Even
+  /// after successful rollback, converted reads return Err::HARDWARE_STATE_UNKNOWN
+  /// until verified recovery. A failed rollback marks CONFIG dirty too.
   ///
   /// @note Existing alert thresholds are not re-encoded. SettingsSnapshot
   /// thresholdsDirty is set after a scale change so applications can reapply
@@ -905,17 +905,18 @@ public:
   /// Read diagnostic, alert configuration, and alert flag bits.
   ///
   /// This performs a destructive hardware read of DIAG_ALRT. It can clear
-  /// CNVRF and latched limit flags; it does not clear ENERGYOF, CHARGEOF, or
-  /// MATHOF. The exact raw value is preserved in getDiagAlertSnapshot().
+  /// CNVRF and latched limit flags. ENERGYOF, CHARGEOF and MATHOF remain set.
+  /// getDiagnosticEvents() returns the exact read in DiagnosticEvents::latestRaw.
+  /// getDiagAlertSnapshot() merges it with previously retained evidence.
   /// @param out Receives parsed DIAG_ALRT fields
   /// @return Status::Ok(), or a transport/precondition error
   Status readDiagAlert(DiagAlert& out);
 
   /// Read raw DIAG_ALRT register value.
   ///
-  /// This performs a destructive hardware read and preserves the exact raw
-  /// value in getDiagAlertSnapshot(). It can clear CNVRF and latched limit
-  /// flags, but does not clear ENERGYOF, CHARGEOF, or MATHOF.
+  /// This has the same side effects as readDiagAlert(). The returned value
+  /// contains only the live bits, even when getDiagAlertSnapshot() retains
+  /// evidence from earlier reads.
   /// @param raw Receives the DIAG_ALRT register value
   /// @return Status::Ok(), or a transport/precondition error
   Status readDiagAlertRaw(uint16_t& raw);
