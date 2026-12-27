@@ -3466,6 +3466,114 @@ void test_fixed_calibration_plans_cover_tunnelmonitor_profile_and_strict_limits(
                           static_cast<uint8_t>(st.code));
 }
 
+void test_fixed_calibration_capacity_uses_programmed_scale_before_rounding() {
+  struct Case {
+    uint32_t shuntMicroOhms;
+    uint32_t maxMilliAmps;
+    uint32_t explicitNanoAmps;  // Zero selects FROM_MAXIMUM_CURRENT.
+    AdcRange range;
+    uint16_t shuntCal;
+    uint32_t reportedNanoAmps;
+    uint32_t capacityMilliAmps;
+    bool exceeds;
+  };
+  // Independent positive CURRENT limits include 6.015026, 0.799998 and
+  // 0.999998 mA. Rounding the effective nA first gets all three wrong.
+  static constexpr Case cases[] = {
+      {13300,  6, 12, AdcRange::MV_163_84, 2, 11,  6, false},
+      {50000,  1,  2, AdcRange::MV_163_84, 1,  2,  0, true},
+      {50000,  1,  2, AdcRange::MV_40_96,  5,  2,  0, true},
+      {50000,  1,  0, AdcRange::MV_163_84, 2,  3,  1, false},
+      { 5500, 11, 21, AdcRange::MV_163_84, 2, 28, 14, false},
+      { 5500, 11, 21, AdcRange::MV_40_96,  6, 21, 10, true},
+  };
+  for (const auto& c : cases) {
+    CalibrationConfig cfg{};
+    cfg.shuntMicroOhms = c.shuntMicroOhms;
+    cfg.mode = c.explicitNanoAmps == 0 ? CalibrationMode::FROM_MAXIMUM_CURRENT
+                                       : CalibrationMode::EXPLICIT_CURRENT_LSB;
+    cfg.maxCurrentMilliAmps = c.maxMilliAmps;
+    cfg.currentLsbNanoAmps = c.explicitNanoAmps;
+    CalibrationPlan plan{};
+    plan.shuntCal = 0x1234;
+    plan.representableCurrentMilliAmps = 123;
+    const Status st = INA228::INA228::calculateCalibration(cfg, c.range, plan);
+    if (c.exceeds) {
+      TEST_ASSERT_TRUE(st.is(Err::INVALID_CONFIG));
+      TEST_ASSERT_EQUAL_HEX16(0x1234, plan.shuntCal);
+      TEST_ASSERT_EQUAL_UINT32(123, plan.representableCurrentMilliAmps);
+      cfg.allowUnsafePlan = true;
+      TEST_ASSERT_TRUE(INA228::INA228::calculateCalibration(cfg, c.range, plan).ok());
+    } else {
+      TEST_ASSERT_TRUE(st.ok());
+    }
+    TEST_ASSERT_EQUAL_UINT16(c.shuntCal, plan.shuntCal);
+    const uint32_t selected = c.explicitNanoAmps == 0 ? 2 : c.explicitNanoAmps;
+    TEST_ASSERT_EQUAL_UINT32(selected, plan.selectedCurrentLsbNanoAmps);
+    TEST_ASSERT_EQUAL_UINT32(c.reportedNanoAmps, plan.effectiveCurrentLsbNanoAmps);
+    TEST_ASSERT_EQUAL(selected != c.reportedNanoAmps, plan.quantized);
+    TEST_ASSERT_EQUAL_UINT32(c.capacityMilliAmps, plan.representableCurrentMilliAmps);
+    TEST_ASSERT_EQUAL(c.exceeds, plan.maxCurrentExceedsCurrentRegister);
+    TEST_ASSERT_FALSE(plan.maxCurrentExceedsShuntRange);
+    TEST_ASSERT_FALSE(plan.clamped);
+  }
+
+  // Even the largest clamped code must use a widened product.
+  CalibrationConfig clamped{1, CalibrationMode::EXPLICIT_CURRENT_LSB, 1,
+                            std::numeric_limits<uint32_t>::max(), true};
+  CalibrationPlan plan{};
+  TEST_ASSERT_TRUE(INA228::INA228::calculateCalibration(
+      clamped, AdcRange::MV_163_84, plan).ok());
+  TEST_ASSERT_TRUE(plan.clamped);
+  TEST_ASSERT_EQUAL_UINT16(cmd::MASK_SHUNT_CAL, plan.shuntCal);
+  TEST_ASSERT_EQUAL_UINT32(1310677500, plan.representableCurrentMilliAmps);
+}
+
+void test_fixed_calibration_shortfall_requires_opt_in_before_binding() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeConfig(bus);
+  cfg.calibration = {50000, CalibrationMode::EXPLICIT_CURRENT_LSB, 1, 2};
+  TEST_ASSERT_TRUE(dev.bind(cfg).is(Err::INVALID_CONFIG));
+  TEST_ASSERT_EQUAL_UINT32(0, bus.readCalls + bus.writeCalls);
+
+  cfg.calibration.allowUnsafePlan = true;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_EQUAL_UINT16(1, bus.reg16[cmd::REG_SHUNT_CAL]);
+  bus.reg24[cmd::REG_CURRENT] = 0x7FFFF0;
+  float current = 0.0f;
+  TEST_ASSERT_TRUE(dev.readCurrent(current).ok());
+  // Allow a few float ULPs for the stored scale and final conversion.
+  TEST_ASSERT_FLOAT_WITHIN(2.0e-10f, 0.00079999847f, current);
+}
+
+void test_fixed_range_shortfall_preserves_plan_and_accumulator_epoch() {
+  FakeBus bus;
+  bus.autoClearAccumulatorReset = true;
+  INA228::INA228 dev;
+  Config cfg = makeConfig(bus);
+  cfg.calibration = {5500, CalibrationMode::EXPLICIT_CURRENT_LSB, 11, 21};
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  const float scale = dev.currentLsb();
+  const uint32_t before = bus.readCalls + bus.writeCalls;
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).is(Err::INVALID_CONFIG));
+  TEST_ASSERT_EQUAL_UINT32(before, bus.readCalls + bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::SYNCHRONIZED);
+  TEST_ASSERT_TRUE(dev.getConfig().adcRange == AdcRange::MV_163_84);
+  TEST_ASSERT_EQUAL_FLOAT(scale, dev.currentLsb());
+  CalibrationPlan plan{};
+  TEST_ASSERT_TRUE(dev.getCalibrationPlan(plan).ok());
+  TEST_ASSERT_EQUAL_UINT16(2, plan.shuntCal);
+  TEST_ASSERT_EQUAL_UINT32(163840, plan.shuntFullScaleMicrovolts);
+  TEST_ASSERT_EQUAL_UINT32(14, plan.representableCurrentMilliAmps);
+  TEST_ASSERT_FALSE(plan.maxCurrentExceedsCurrentRegister);
+  bus.reg40[cmd::REG_ENERGY] = 50;
+  double energy = 0.0;
+  TEST_ASSERT_TRUE(dev.readEnergy(energy).ok());
+  TEST_ASSERT_TRUE(energy > 0.0);
+}
+
 void test_identity_parser_splits_die_and_revision_strictly() {
   DeviceIdentity identity{};
   TEST_ASSERT_TRUE(INA228::INA228::parseDeviceIdentity(
@@ -5709,6 +5817,9 @@ int main() {
   RUN_TEST(test_instantaneous_sample_wait_includes_bounded_device_timing_margin);
   RUN_TEST(test_legacy_calibration_accepts_well_formed_bindings_and_rejects_real_shortfall);
   RUN_TEST(test_fixed_calibration_plans_cover_tunnelmonitor_profile_and_strict_limits);
+  RUN_TEST(test_fixed_calibration_capacity_uses_programmed_scale_before_rounding);
+  RUN_TEST(test_fixed_calibration_shortfall_requires_opt_in_before_binding);
+  RUN_TEST(test_fixed_range_shortfall_preserves_plan_and_accumulator_epoch);
   RUN_TEST(test_identity_parser_splits_die_and_revision_strictly);
   RUN_TEST(test_cooperative_initialize_budget_order_forwarding_and_alert_determinism);
   RUN_TEST(test_initialize_failure_injection_covers_every_transfer_stage);

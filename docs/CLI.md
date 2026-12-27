@@ -178,6 +178,10 @@ a fixed-unit calibration requires rebinding/reinitialization. Do not interpret
 plausible current, power, energy, or charge output as valid if the firmware
 profile does not match the physical shunt.
 
+The fixed-unit planner checks positive current capacity at the programmed
+`SHUNT_CAL` scale. An `adcrange` change that makes this profile exceed the
+shunt or current-register range returns `INVALID_CONFIG` before any write.
+
 ## Status-sensitive and raw access
 
 `DIAG_ALRT` combines configuration with live clear-on-read diagnostic evidence.

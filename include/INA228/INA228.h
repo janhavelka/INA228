@@ -148,10 +148,10 @@ struct DiagAlertSnapshot {
 struct CalibrationPlan {
   uint16_t shuntCal = 0;                 ///< Planned SHUNT_CAL register value
   uint32_t selectedCurrentLsbNanoAmps = 0; ///< Requested/selected CURRENT_LSB
-  uint32_t effectiveCurrentLsbNanoAmps = 0; ///< CURRENT_LSB after register quantization
-  uint32_t representableCurrentMilliAmps = 0; ///< Signed CURRENT register range
+  uint32_t effectiveCurrentLsbNanoAmps = 0; ///< Effective CURRENT_LSB rounded to whole nA
+  uint32_t representableCurrentMilliAmps = 0; ///< Positive CURRENT capacity in whole mA
   uint32_t shuntFullScaleMicrovolts = 0; ///< Active shunt ADC full-scale voltage
-  bool quantized = false;                ///< True when effective LSB differs from selected LSB
+  bool quantized = false;                ///< True when the two reported whole-nA values differ
   bool clamped = false;                  ///< True when SHUNT_CAL was clamped
   bool maxCurrentExceedsShuntRange = false; ///< Requested current exceeds shunt ADC range
   bool maxCurrentExceedsCurrentRegister = false; ///< Requested current exceeds CURRENT range
@@ -418,9 +418,12 @@ public:
   Status acknowledgeDiagnosticEvents(uint16_t mask);
 
   /// Pure fixed-unit calibration planner; performs no I2C.
+  /// Uses the programmed SHUNT_CAL scale and maximum positive CURRENT code
+  /// to compute capacity, rounding down only at whole mA. The rounded nA
+  /// fields are for reporting. Insufficient capacity requires allowUnsafePlan.
   /// @param config Fixed-unit calibration request
   /// @param range Shunt ADC full-scale selection
-  /// @param out Receives the deterministic plan
+  /// @param out Receives the plan on success. Unchanged on failure.
   /// @return Status::Ok(), or a calibration validation/range error
   static Status calculateCalibration(const CalibrationConfig& config,
                                      AdcRange range, CalibrationPlan& out);

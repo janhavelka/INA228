@@ -209,13 +209,15 @@ Prefer the fixed-unit `CalibrationConfig`:
 `shuntMicroOhms`, `maxCurrentMilliAmps`, `currentLsbNanoAmps`, `ADCRANGE`, and
 `SHUNT_CAL` are planned as one contract. `calculateCalibration()` is pure and
 reports the selected/effective LSB, register value, quantization, clamping,
-current-register range, and shunt-voltage range. Unsafe plans fail unless the
-caller explicitly sets `allowUnsafePlan`.
+current-register range, and shunt-voltage range. The fixed-unit planner checks
+the largest positive CURRENT code (524287) at the programmed `SHUNT_CAL` scale.
+It rounds capacity down to whole mA. Unsafe plans fail unless the caller
+explicitly sets `allowUnsafePlan`. On success, check the plan's range flags.
+The effective LSB reported in whole nA can hide a fractional step.
 
-Legacy float calibration also rejects a rounded milliamp request above the
-integer plan's representable CURRENT limit, including during calibration/range
-changes. Near-full-scale inputs previously accepted may now need adjustment;
-the legacy SHUNT_CAL formula itself is unchanged.
+Legacy float calibration compares the request against the positive limit at
+the converted scale. It allows two LSBs for its `2^19` design convention and
+float rounding. Fixed-unit plans use the strict limit.
 
 Current, power, energy, charge, and power-threshold conversions are unavailable
 without valid calibration. Changing range, calibration, mode/timing, triggered

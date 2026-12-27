@@ -112,9 +112,9 @@ enum class CalibrationMode : uint8_t {
 
 /// @brief Fixed-unit calibration request.
 ///
-/// maxCurrentMilliAmps is required in both calibrated modes. It validates the
-/// electrical shunt range and is not silently changed to obtain a convenient
-/// CURRENT_LSB.
+/// maxCurrentMilliAmps is required in both calibrated modes. The planner
+/// checks the electrical shunt range and the positive CURRENT capacity at
+/// the programmed scale without changing the requested maximum.
 struct CalibrationConfig {
   uint32_t shuntMicroOhms = 0; ///< Installed shunt resistance in micro-ohms
   CalibrationMode mode = CalibrationMode::NONE; ///< CURRENT_LSB selection mode

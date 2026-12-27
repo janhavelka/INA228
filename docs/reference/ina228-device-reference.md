@@ -132,6 +132,12 @@ addresses.
   upward so register quantization cannot reduce representable positive current
   below the caller's requested maximum. Explicit-current-LSB planning retains
   nearest-value rounding because its caller selected the LSB directly.
+- For both fixed-unit modes, TI SLYS021A Table 7-12 and §8.1.2 equation 2 give
+  the positive capacity in whole mA as
+  `floor(SHUNT_CAL * 524287 * 625 / (shuntMicroOhms * multiplier * 8192))`.
+  The multiplier is 1 or 4 for `ADCRANGE=0` or `1`, respectively. For example,
+  at 50 mΩ and `ADCRANGE=0`, `SHUNT_CAL=1` gives 0.799998 mA at the maximum
+  code. The rounded LSB displays 2 nA, but a 1 mA request exceeds capacity.
 - `Current [A] = CURRENT_LSB * CURRENT`.
 - `Power [W] = 3.2 * CURRENT_LSB * POWER`.
 - `Energy [J] = 16 * 3.2 * CURRENT_LSB * ENERGY`.

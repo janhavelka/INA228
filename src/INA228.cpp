@@ -368,11 +368,12 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
                          "Shunt and maximum current must be nonzero");
   }
 
+  static constexpr uint64_t MAX_CURRENT_CODE = 524287ULL;
   uint64_t selectedNanoAmps = 0;
   if (config.mode == CalibrationMode::FROM_MAXIMUM_CURRENT) {
     const uint64_t numerator =
         static_cast<uint64_t>(config.maxCurrentMilliAmps) * 1000000ULL;
-    selectedNanoAmps = (numerator + 524286ULL) / 524287ULL;
+    selectedNanoAmps = (numerator + MAX_CURRENT_CODE - 1) / MAX_CURRENT_CODE;
   } else {
     selectedNanoAmps = config.currentLsbNanoAmps;
   }
@@ -389,8 +390,7 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
   plan.maxCurrentExceedsShuntRange =
       requestedShuntMicrovolts > plan.shuntFullScaleMicrovolts;
 
-  const double rangeMultiplier =
-      range == AdcRange::MV_40_96 ? 4.0 : 1.0;
+  const uint32_t rangeMultiplier = range == AdcRange::MV_40_96 ? 4U : 1U;
   double requestedCal = cmd::SHUNT_CAL_FACTOR *
       (static_cast<double>(selectedNanoAmps) * 1.0e-9) *
       (static_cast<double>(config.shuntMicroOhms) * 1.0e-6) *
@@ -422,9 +422,15 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
   }
   plan.effectiveCurrentLsbNanoAmps =
       static_cast<uint32_t>(std::round(effectiveNanoAmps));
-  plan.representableCurrentMilliAmps = static_cast<uint32_t>(
-      (static_cast<uint64_t>(plan.effectiveCurrentLsbNanoAmps) * 524287ULL) /
-      1000000ULL);
+
+  // With shunt in micro-ohms and capacity in mA, TI equation 2 gives
+  // 10^9 / SHUNT_CAL_FACTOR = 625 / 8192. Floor only the final capacity.
+  const uint64_t capacityNumerator =
+      static_cast<uint64_t>(plan.shuntCal) * MAX_CURRENT_CODE * 625ULL;
+  const uint64_t capacityDenominator =
+      static_cast<uint64_t>(config.shuntMicroOhms) * rangeMultiplier * 8192ULL;
+  plan.representableCurrentMilliAmps =
+      static_cast<uint32_t>(capacityNumerator / capacityDenominator);
   plan.maxCurrentExceedsCurrentRegister =
       config.maxCurrentMilliAmps > plan.representableCurrentMilliAmps;
   plan.quantized = plan.effectiveCurrentLsbNanoAmps !=
