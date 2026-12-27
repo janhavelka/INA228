@@ -172,8 +172,8 @@ struct Config {
   /// Legacy calibration compares maxExpectedCurrentA with the positive
   /// CURRENT limit at the converted scale, allowing two LSBs for the 2^19
   /// design convention and float rounding. Fixed-unit limits are strict.
-  float shuntResistanceOhm = 0.0f;      ///< Installed Kelvin-sensed shunt value in ohms (0 = uncalibrated)
-  float maxExpectedCurrentA = 0.0f;     ///< CURRENT_LSB design point in amps (0 = uncalibrated)
+  float shuntResistanceOhm = 0.0f;      ///< Legacy shunt value in ohms. Leave zero for fixed-unit calibration.
+  float maxExpectedCurrentA = 0.0f;     ///< Legacy design current in amps. Leave zero for fixed-unit calibration.
 
   // === Temperature Compensation (optional) ===
   bool tempCompEnabled = false;          ///< Enable shunt temperature compensation

@@ -9,7 +9,7 @@ namespace INA228 {
 /// @brief Error codes for all INA228 operations.
 enum class Err : uint8_t {
   OK = 0,                    ///< Operation successful
-  NOT_INITIALIZED,           ///< begin() not called
+  NOT_INITIALIZED,           ///< No initialized driver session
   INVALID_CONFIG,            ///< Invalid configuration parameter
   I2C_ERROR,                 ///< I2C communication failure
   TIMEOUT,                   ///< Operation timed out

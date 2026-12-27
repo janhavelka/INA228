@@ -9,7 +9,6 @@
 #include "Arduino.h"
 #include "Wire.h"
 
-SerialClass Serial;
 TwoWire Wire;
 
 #include "INA228/INA228.h"
@@ -54,8 +53,6 @@ struct TransferEvent {
   uint8_t address = 0;
   uint8_t reg = 0;
   uint32_t timeoutMs = 0;
-  size_t txLen = 0;
-  size_t rxLen = 0;
 };
 
 struct FakeBus {
@@ -120,7 +117,7 @@ Status fakeWrite(uint8_t addr, const uint8_t* data, size_t len, uint32_t timeout
   if (bus->transferHistoryCount <
       sizeof(bus->transferHistory) / sizeof(bus->transferHistory[0])) {
     bus->transferHistory[bus->transferHistoryCount++] =
-        TransferEvent{TransferKind::WRITE, addr, reg, timeoutMs, len, 0};
+        TransferEvent{TransferKind::WRITE, addr, reg, timeoutMs};
   }
   const uint16_t value = (len == 3) ?
       static_cast<uint16_t>((static_cast<uint16_t>(data[1]) << 8) | data[2]) : 0;
@@ -234,8 +231,7 @@ Status fakeWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen, uint8_t*
   if (bus->transferHistoryCount <
       sizeof(bus->transferHistory) / sizeof(bus->transferHistory[0])) {
     bus->transferHistory[bus->transferHistoryCount++] =
-        TransferEvent{TransferKind::WRITE_READ, addr, reg, timeoutMs,
-                      txLen, rxLen};
+        TransferEvent{TransferKind::WRITE_READ, addr, reg, timeoutMs};
   }
   if (reg < 64) {
     bus->readMatchCount[reg]++;
@@ -3583,6 +3579,25 @@ void test_fixed_calibration_shortfall_requires_opt_in_before_binding() {
   TEST_ASSERT_FLOAT_WITHIN(2.0e-10f, 0.00079999847f, current);
 }
 
+void test_settings_follow_fixed_calibration_warnings_after_range_change() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeConfig(bus);
+  cfg.calibration = {10000, CalibrationMode::EXPLICIT_CURRENT_LSB, 10000, 100000, true};
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  SettingsSnapshot settings{};
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_FALSE(settings.calibrationClamped);
+  TEST_ASSERT_FALSE(settings.maxCurrentExceedsShuntRange);
+
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x7FFF, settings.shuntCal);
+  TEST_ASSERT_EQUAL_HEX16(bus.reg16[cmd::REG_SHUNT_CAL], settings.shuntCal);
+  TEST_ASSERT_TRUE(settings.calibrationClamped);
+  TEST_ASSERT_TRUE(settings.maxCurrentExceedsShuntRange);
+}
+
 void test_fixed_range_shortfall_preserves_plan_and_accumulator_epoch() {
   FakeBus bus;
   bus.autoClearAccumulatorReset = true;
@@ -6152,6 +6167,7 @@ int main() {
   RUN_TEST(test_fixed_calibration_capacity_uses_programmed_scale_before_rounding);
   RUN_TEST(test_fixed_calibration_preserves_exact_shunt_cal_in_both_ranges);
   RUN_TEST(test_fixed_calibration_shortfall_requires_opt_in_before_binding);
+  RUN_TEST(test_settings_follow_fixed_calibration_warnings_after_range_change);
   RUN_TEST(test_fixed_range_shortfall_preserves_plan_and_accumulator_epoch);
   RUN_TEST(test_identity_parser_splits_die_and_revision_strictly);
   RUN_TEST(test_cooperative_initialize_budget_order_forwarding_and_alert_determinism);

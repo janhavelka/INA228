@@ -19,7 +19,7 @@ namespace INA228 {
 
 /// @brief Driver state for health monitoring.
 enum class DriverState : uint8_t {
-  UNINIT,    ///< begin() not called or end() called
+  UNINIT,    ///< No initialized driver session
   READY,     ///< Operational, consecutiveFailures == 0
   DEGRADED,  ///< Transport failures; PASSIVE stays here until successful I/O/recovery
   OFFLINE    ///< LATCH_OFFLINE only: consecutiveFailures >= offlineThreshold
@@ -89,13 +89,13 @@ struct SettingsSnapshot {
   ConvTime vtempConvTime = ConvTime::US_1052; ///< Cached temperature conversion time
   Averaging averaging = Averaging::AVG_1; ///< Cached ADC averaging selection
   AdcRange adcRange = AdcRange::MV_163_84; ///< Cached shunt ADC range
-  float shuntResistanceOhm = 0.0f;      ///< Bound shunt resistance in ohms
-  float maxExpectedCurrentA = 0.0f;     ///< Bound maximum expected current
+  float shuntResistanceOhm = 0.0f;      ///< Legacy shunt value, zero for fixed-unit calibration
+  float maxExpectedCurrentA = 0.0f;     ///< Legacy maximum, zero for fixed-unit calibration
   bool tempCompEnabled = false;         ///< Cached temperature-compensation state
   uint16_t shuntTempCoeffPpmC = 0;      ///< Cached shunt coefficient in ppm/C
   uint8_t convDelayMs2 = 0;             ///< Cached conversion delay in 2-ms units
   float currentLsb = 0.0f;             ///< Actual amps/LSB used for converted current-derived values
-  uint16_t shuntCal = 0;               ///< Actual SHUNT_CAL value programmed by the driver
+  uint16_t shuntCal = 0;               ///< Desired SHUNT_CAL value, even before initialization
   bool calibrated = false;             ///< True when SHUNT_CAL/currentLsb are usable and hardware is clean
   bool calibrationClamped = false;     ///< True when requested calibration was clamped to SHUNT_CAL range
   bool maxCurrentExceedsShuntRange = false; ///< True when max A * shunt ohms exceeds ADC full-scale
@@ -269,7 +269,7 @@ struct JobSnapshot {
 /// @brief Exactly-once terminal result returned by takeJobResult().
 struct JobResult {
   JobSnapshot job{};                   ///< Terminal job snapshot
-  bool hasInstantaneousSample = false; ///< True when sample payload is present
+  bool hasInstantaneousSample = false; ///< Payload present. Check job success and validChannels before use.
   InstantaneousSample instantaneousSample{}; ///< Optional committed sample
 };
 
@@ -370,11 +370,11 @@ public:
   Status pollJob(uint32_t nowMs, uint8_t maxTransfers);
 
   /// Cancel the active job with no I2C. Partial writes require resync.
-  /// @return Err::CANCELLED when cancelled, or a lifecycle error
+  /// @return Err::CANCELLED when cancelled, Status::Ok() when idle
   Status cancelJob();
 
   /// Cancel as an owner deadline expiry with no I2C.
-  /// @return Err::OPERATION_TIMEOUT when cancelled, or a lifecycle error
+  /// @return Err::OPERATION_TIMEOUT on expiry, Status::Ok() when idle
   Status timeoutJob();
 
   /// Return the current job snapshot without I2C.
@@ -443,14 +443,14 @@ public:
   /// Return exact transfer/wait/retry bounds for the current desired profile.
   /// @param kind Cooperative operation kind
   /// @param out Receives the declared bounds
-  /// @return Status::Ok(), or Err::INVALID_PARAM for unsupported kinds
+  /// @return Status::Ok(), Err::NOT_BOUND or Err::INVALID_PARAM for unsupported kinds
   Status getJobLimits(JobKind kind, JobLimits& out) const;
 
   /// Initialize the driver with configuration
   /// @param config Configuration including transport callbacks and calibration
-  /// @return Status::Ok() on success, error otherwise. Definite address NACK
-  /// during identity/MEMSTAT reads maps to DEVICE_NOT_FOUND; timeout, data
-  /// NACK, bus, and generic I2C errors are returned with their transport code.
+  /// @return Status::Ok() on success. A definite address NACK on the first
+  /// MANUFACTURER_ID read maps to DEVICE_NOT_FOUND. Later reads preserve
+  /// the transport error code.
   /// @note Startup verifies MEMSTAT by reading DIAG_ALRT. The observed evidence
   /// is preserved in getDiagAlertSnapshot(), but the hardware read can still
   /// clear CNVRF and latched diagnostic evidence.
@@ -476,7 +476,7 @@ public:
   /// application wants an observable, status-returning hardware shutdown.
   void end();
 
-  /// Check if begin() completed successfully and end() has not been called
+  /// Check whether cooperative or synchronous initialization is still valid
   /// @return True when the driver session is initialized
   bool isInitialized() const { return _initialized; }
 
@@ -553,11 +553,11 @@ public:
   /// @return Saturating consecutive-failure counter
   uint8_t consecutiveFailures() const { return _consecutiveFailures; }
 
-  /// Total failure count (lifetime)
+  /// Total failures since the last successful bind()
   /// @return Saturating tracked failure count
   uint32_t totalFailures() const { return _totalFailures; }
 
-  /// Total success count (lifetime)
+  /// Total successes since the last successful bind()
   /// @return Saturating tracked success count
   uint32_t totalSuccess() const { return _totalSuccess; }
 
@@ -649,18 +649,18 @@ public:
   /// maxInstructions is greater than zero.
   /// @param nowMs Current monotonic timestamp in milliseconds
   /// @param maxInstructions Maximum transport callbacks allowed, from 1 upward
-  /// @param ready Cleared before polling, then set true when the sample is ready
+  /// @param ready True when a tracked trigger is ready or when no trigger is
+  /// pending. With no pending trigger this returns true without reading CNVRF.
   /// @return Status::Ok() when polled, or a validation/transport error
   Status pollMeasurementReady(uint32_t nowMs, uint8_t maxInstructions,
                               bool& ready);
 
   /// Legacy fixed-step instantaneous-sample convenience.
   ///
-  /// Each call consumes at most maxInstructions backend transfers. A 16-bit or
-  /// 24-bit register read is one instruction. The steady continuous-mode path
-  /// reads VSHUNT, VBUS, DIETEMP, CURRENT, and POWER only; ENERGY and CHARGE
-  /// are intentionally excluded. Outputs are committed only when OK is
-  /// returned and remain unchanged while IN_PROGRESS is returned.
+  /// Requires Config::nowMs and a positive transfer budget. Drives the same
+  /// triggered job as startInstantaneousSample(), including configuration
+  /// checks, DIAG_ALRT, measurement reads and ADC mode restoration. Triggering
+  /// invalidates accumulation. Outputs change only on success.
   /// Only resumes jobs started by this convenience. An owner-started job or
   /// result returns BUSY and remains available to that owner.
   /// @deprecated Prefer startInstantaneousSample(), pollJob(), and
@@ -1043,7 +1043,7 @@ public:
   /// @return Status::Ok(), or a transport/precondition error
   Status readManufacturerId(uint16_t& id);
 
-  /// Read device ID (expect 0x2281)
+  /// Read raw DEVICE_ID (DIEID 0x228 in bits 15:4, revision in bits 3:0)
   /// @param id Receives the raw DEVICE_ID value
   /// @return Status::Ok(), or a transport/precondition error
   Status readDeviceId(uint16_t& id);
@@ -1209,7 +1209,6 @@ private:
   /// Called ONLY from tracked transport wrappers
   Status _updateHealth(const Status& st);
 
-  /// Record non-transport semantic failures that make recovery unsuccessful.
   /// Reject normal public I2C while the driver is latched OFFLINE.
   Status _ensureNormalI2cAllowed() const;
 
@@ -1236,8 +1235,6 @@ private:
   void _clearCapturedAccumulatorEvidence();
   void _markHardwareDirty(uint8_t reg);
   void _markHardwareDirty(uint8_t reg, const Status& cause);
-  void _markConfigReplayDirty(const Status& cause);
-  void _markCalibrationDirty(const Status& cause);
   void _clearHardwareDirty();
   void _markThresholdsDirty();
   Status _writeThresholdRegister(uint8_t reg, uint16_t value);
@@ -1305,9 +1302,6 @@ private:
 
   // Calibration state
   float _currentLsb = 0.0f;  ///< Amps per LSB (0 = uncalibrated)
-  uint16_t _shuntCal = 0;    ///< Computed SHUNT_CAL register value
-  bool _calibrationClamped = false;
-  bool _maxCurrentExceedsShuntRange = false;
   CalibrationPlan _calibrationPlan{};
   bool _usesFixedCalibration = false;
   bool _hardwareDirty = false;

@@ -11,6 +11,8 @@
 namespace INA228 {
 namespace {
 
+static constexpr Status NOT_INITIALIZED_STATUS =
+    Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
 static constexpr uint32_t RESET_STARTUP_MS =
     (cmd::POR_STARTUP_US + 999U) / 1000U;
 /// Margin above the nominal device-timed interval for the +/-1% oscillator.
@@ -27,9 +29,7 @@ static constexpr uint16_t ACCUMULATOR_OVERFLOW_BITS =
     cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF;
 static constexpr uint16_t DIAG_EVIDENCE_MASK =
     ACCUMULATOR_OVERFLOW_BITS | cmd::DIAG_MATHOF |
-    cmd::DIAG_TMPOL | cmd::DIAG_SHNTOL | cmd::DIAG_SHNTUL |
-    cmd::DIAG_BUSOL | cmd::DIAG_BUSUL | cmd::DIAG_POL |
-    cmd::DIAG_CNVRF;
+    cmd::DIAG_CLEAR_ON_READ_MASK;
 
 /// @brief Wrap-safe "has @p waitMs elapsed since @p startMs" test.
 ///
@@ -559,10 +559,7 @@ Status INA228::bind(const Config& config) {
   _deviceIdentityValid = false;
   _calibrationPlan = plan;
   _usesFixedCalibration = usesFixed;
-  _shuntCal = plan.shuntCal;
   _currentLsb = _plannedCurrentLsbAmps();
-  _calibrationClamped = plan.clamped;
-  _maxCurrentExceedsShuntRange = plan.maxCurrentExceedsShuntRange;
   _diagAlertConfigBits = _desiredDiagConfigBits();
   _diagAlertSnapshot = DiagAlertSnapshot{};
   _diagnosticEvents = DiagnosticEvents{};
@@ -794,9 +791,6 @@ Status INA228::_failJob(const Status& status, bool failedSideEffectingTransfer,
                         uint32_t nowMs) {
   const bool identityJob = _jobSnapshot.kind == JobKind::INITIALIZE ||
                            _jobSnapshot.kind == JobKind::REINITIALIZE;
-  const bool resetMayHaveInvalidatedTrigger =
-      _jobSnapshot.kind == JobKind::RESET &&
-      (failedSideEffectingTransfer || _jobHadSuccessfulWrite);
   JobEffect effect = JobEffect::NONE;
   if (failedSideEffectingTransfer) {
     effect = JobEffect::INDETERMINATE;
@@ -823,9 +817,6 @@ Status INA228::_failJob(const Status& status, bool failedSideEffectingTransfer,
   if (_deferredTimeOrigin == DeferredTimeOrigin::JOB_WAIT) {
     _deferredTimeOrigin = DeferredTimeOrigin::NONE;
   }
-  if (identityJob || resetMayHaveInvalidatedTrigger) {
-    _invalidateTriggeredConversionTiming();
-  }
   if (verificationJob && failedSideEffectingTransfer &&
       !invalidatesHardwareState) {
     // A failed destructive DIAG read may still have consumed CNVRF. Preserve
@@ -842,17 +833,12 @@ Status INA228::_cancelJob(const Status& status, JobState state) {
   JobEffect effect = JobEffect::NONE;
   const bool identityJob = _jobSnapshot.kind == JobKind::INITIALIZE ||
                            _jobSnapshot.kind == JobKind::REINITIALIZE;
-  const bool resetInvalidatedTrigger =
-      _jobSnapshot.kind == JobKind::RESET && _jobHadSuccessfulWrite;
   if (_jobHadSuccessfulWrite || identityJob) {
     if (_jobHadSuccessfulWrite) effect = JobEffect::PARTIAL;
     _invalidateJobHardwareState(status);
   }
   if (_deferredTimeOrigin == DeferredTimeOrigin::JOB_WAIT) {
     _deferredTimeOrigin = DeferredTimeOrigin::NONE;
-  }
-  if (identityJob || resetInvalidatedTrigger) {
-    _invalidateTriggeredConversionTiming();
   }
   _sampleScratch = InstantaneousSample{};
   return _finishJob(status, state, effect, _nowMs());
@@ -1099,7 +1085,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_CONFIG);
       st = writeReg16(cmd::REG_CONFIG, _buildConfig());
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       _setJobPhase(JobPhase::WRITE_DIAG);
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
 
@@ -1107,7 +1092,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_DIAG_ALRT);
       st = writeReg16(cmd::REG_DIAG_ALRT, _desiredDiagConfigBits());
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       _diagAlertConfigBits = _desiredDiagConfigBits();
       _setJobPhase(JobPhase::WRITE_TEMPCO);
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
@@ -1117,7 +1101,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       st = writeReg16(cmd::REG_SHUNT_TEMPCO,
                       _config.shuntTempCoeffPpmC & cmd::MASK_SHUNT_TEMPCO);
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       _setJobPhase(JobPhase::WRITE_SHUNT_CAL);
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
 
@@ -1125,7 +1108,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_SHUNT_CAL);
       st = writeReg16(cmd::REG_SHUNT_CAL, _calibrationPlan.shuntCal);
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       _setJobPhase(JobPhase::WRITE_ADC_CONFIG);
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
 
@@ -1133,7 +1115,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_ADC_CONFIG);
       st = writeReg16(cmd::REG_ADC_CONFIG, _buildAdcConfig());
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       if (isTriggeredMode(_config.mode)) {
         _markTriggeredConversionStarted();
       }
@@ -1205,7 +1186,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
         if (_configurationGeneration == 0) ++_configurationGeneration;
         _invalidateAccumulatorEpoch();
       }
-      _shuntCal = _calibrationPlan.shuntCal;
       _currentLsb = _plannedCurrentLsbAmps();
       return _finishJob(Status::Ok(), JobState::SUCCEEDED,
                         JobEffect::CONFIRMED, nowMs);
@@ -1305,7 +1285,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_ADC_CONFIG);
       st = writeReg16(cmd::REG_ADC_CONFIG, _buildAdcConfig());
       if (!st.ok()) return _failJob(st, true, nowMs);
-      _jobHadSuccessfulWrite = true;
       _setJobPhase(JobPhase::SAMPLE_VERIFY_ADC);
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
 
@@ -1330,9 +1309,6 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       if (!st.ok()) {
         return _finishJob(st, JobState::FAILED, JobEffect::CONFIRMED, nowMs);
       }
-      _sampleScratch.operationId = _jobSnapshot.operationId;
-      _sampleScratch.requestToken = _jobSnapshot.requestToken;
-      _sampleScratch.configurationGeneration = _configurationGeneration;
       _sampleScratch.validChannels =
           CHANNEL_SHUNT_VOLTAGE_VALID | CHANNEL_BUS_VOLTAGE_VALID |
           CHANNEL_TEMPERATURE_VALID | CHANNEL_CURRENT_VALID |
@@ -1353,11 +1329,7 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       _hardwareState = HardwareState::RESYNC_REQUIRED;
       // Reset invalidates any earlier conversion. Discard its timing before
       // arming the reset wait so the single deferred origin stays unambiguous.
-      _trigPending = false;
-      _trigStartMs = 0;
-      if (_deferredTimeOrigin == DeferredTimeOrigin::TRIGGERED_CONVERSION) {
-        _deferredTimeOrigin = DeferredTimeOrigin::NONE;
-      }
+      _invalidateTriggeredConversionTiming();
       _armPostWriteTimeOrigin(DeferredTimeOrigin::JOB_WAIT);
       _setJobPhase(JobPhase::RESET_WAIT);
       return Status{Err::IN_PROGRESS, 0, "Reset startup wait in progress"};
@@ -1531,9 +1503,6 @@ void INA228::end() {
   _accumulationReady = false;
   _accumulatorOverflowMask = 0;
   _currentLsb = 0.0f;
-  _shuntCal = 0;
-  _calibrationClamped = false;
-  _maxCurrentExceedsShuntRange = false;
   _calibrationPlan = CalibrationPlan{};
   _usesFixedCalibration = false;
   _hardwareDirty = false;
@@ -1622,11 +1591,11 @@ Status INA228::getSettings(SettingsSnapshot& out) const {
   out.shuntTempCoeffPpmC = _config.shuntTempCoeffPpmC;
   out.convDelayMs2 = _config.convDelayMs2;
   out.currentLsb = _currentLsb;
-  out.shuntCal = _shuntCal;
-  out.calibrated = _currentLsb > 0.0f && _shuntCal > 0 && !_hardwareDirty &&
+  out.shuntCal = _calibrationPlan.shuntCal;
+  out.calibrated = _currentLsb > 0.0f && out.shuntCal > 0 && !_hardwareDirty &&
                    _hardwareState == HardwareState::SYNCHRONIZED;
-  out.calibrationClamped = _calibrationClamped;
-  out.maxCurrentExceedsShuntRange = _maxCurrentExceedsShuntRange;
+  out.calibrationClamped = _calibrationPlan.clamped;
+  out.maxCurrentExceedsShuntRange = _calibrationPlan.maxCurrentExceedsShuntRange;
   out.hardwareDirty = _hardwareDirty;
   out.dirtyRegisterMask = _dirtyRegisterMask;
   out.hardwareDirtyCause = _hardwareDirtyCause;
@@ -1842,7 +1811,7 @@ Status INA228::readIntegerSample(IntegerSample& out) {
 
 Status INA228::convertRawSample(const RawSample& raw, IntegerSample& out) const {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status calStatus = _ensureCalibrated();
   if (!calStatus.ok()) return calStatus;
@@ -2025,7 +1994,7 @@ Status INA228::isConversionReady(bool& ready) {
 Status INA228::pollConversionReady(uint32_t nowMs, bool& ready) {
   ready = false;
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2050,7 +2019,7 @@ Status INA228::pollMeasurementReady(uint32_t nowMs, uint8_t maxInstructions,
                                     bool& ready) {
   ready = false;
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   if (maxInstructions == 0) {
     return Status::Error(Err::INVALID_PARAM, "maxInstructions must be > 0");
@@ -2089,7 +2058,7 @@ Status INA228::pollMeasurementReady(uint32_t nowMs, uint8_t maxInstructions,
 
 Status INA228::setMode(Mode mode) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2114,7 +2083,7 @@ Status INA228::setMode(Mode mode) {
 
 Status INA228::getMode(Mode& out) const {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   out = _config.mode;
   return Status::Ok();
@@ -2122,7 +2091,7 @@ Status INA228::getMode(Mode& out) const {
 
 Status INA228::triggerConversion(Mode mode) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2147,7 +2116,7 @@ Status INA228::startTriggeredMeasurement(Mode mode) {
 
 Status INA228::setVbusConvTime(ConvTime ct) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2171,7 +2140,7 @@ Status INA228::setVbusConvTime(ConvTime ct) {
 
 Status INA228::setVshuntConvTime(ConvTime ct) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2195,7 +2164,7 @@ Status INA228::setVshuntConvTime(ConvTime ct) {
 
 Status INA228::setTempConvTime(ConvTime ct) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2219,7 +2188,7 @@ Status INA228::setTempConvTime(ConvTime ct) {
 
 Status INA228::setAveraging(Averaging avg) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2243,7 +2212,7 @@ Status INA228::setAveraging(Averaging avg) {
 
 Status INA228::setAdcRange(AdcRange range) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2252,51 +2221,32 @@ Status INA228::setAdcRange(AdcRange range) {
   }
 
   const AdcRange oldRange = _config.adcRange;
-  const float oldCurrentLsb = _currentLsb;
-  const uint16_t oldShuntCal = _shuntCal;
-  const bool oldClamped = _calibrationClamped;
-  const bool oldMaxCurrentExceedsRange = _maxCurrentExceedsShuntRange;
-  const CalibrationPlan oldPlan = _calibrationPlan;
   const uint16_t oldConfigReg = _buildConfig();
 
-  uint16_t newShuntCal = 0;
-  float newCurrentLsb = 0.0f;
-  bool newClamped = false;
-  bool newMaxCurrentExceedsRange = false;
-  CalibrationPlan newPlan = oldPlan;
-  newPlan.shuntFullScaleMicrovolts =
-      range == AdcRange::MV_40_96 ? 40960U : 163840U;
+  float legacyCurrentLsb = 0.0f;
+  CalibrationPlan newPlan{};
   if (_usesFixedCalibration) {
     Status planStatus = calculateCalibration(_config.calibration, range, newPlan);
     if (!planStatus.ok()) return planStatus;
-    newShuntCal = newPlan.shuntCal;
-    const double fixedShuntOhms =
-        static_cast<double>(_config.calibration.shuntMicroOhms) * 1.0e-6;
-    const double rangeMultiplier =
-        range == AdcRange::MV_40_96 ? 4.0 : 1.0;
-    newCurrentLsb = static_cast<float>(static_cast<double>(newPlan.shuntCal) /
-        (cmd::SHUNT_CAL_FACTOR * fixedShuntOhms * rangeMultiplier));
-    newClamped = newPlan.clamped;
-    newMaxCurrentExceedsRange = newPlan.maxCurrentExceedsShuntRange;
   } else if (_config.shuntResistanceOhm > 0.0f &&
              _config.maxExpectedCurrentA > 0.0f) {
     Status st = buildLegacyCalibrationPlan(_config.shuntResistanceOhm,
                                            _config.maxExpectedCurrentA,
-                                           range, newPlan, newCurrentLsb);
+                                           range, newPlan, legacyCurrentLsb);
     if (!st.ok()) {
       return st;
     }
-    newShuntCal = newPlan.shuntCal;
-    newClamped = newPlan.clamped;
-    newMaxCurrentExceedsRange = newPlan.maxCurrentExceedsShuntRange;
-    if (newClamped || newMaxCurrentExceedsRange ||
+    if (newPlan.clamped || newPlan.maxCurrentExceedsShuntRange ||
         newPlan.maxCurrentExceedsCurrentRegister) {
       return Status::Error(Err::INVALID_CONFIG,
-                           newClamped ? "SHUNT_CAL would clamp" :
-                           newMaxCurrentExceedsRange ?
+                           newPlan.clamped ? "SHUNT_CAL would clamp" :
+                           newPlan.maxCurrentExceedsShuntRange ?
                                "Maximum current exceeds shunt range" :
                                "CURRENT_LSB cannot represent maximum current");
     }
+  } else {
+    newPlan.shuntFullScaleMicrovolts =
+        range == AdcRange::MV_40_96 ? 40960U : 163840U;
   }
 
   _config.adcRange = range;
@@ -2309,41 +2259,32 @@ Status INA228::setAdcRange(AdcRange range) {
     return st;
   }
 
-  st = writeReg16(cmd::REG_SHUNT_CAL, newShuntCal);
+  st = writeReg16(cmd::REG_SHUNT_CAL, newPlan.shuntCal);
   if (!st.ok()) {
     Status rollback = writeReg16(cmd::REG_CONFIG, oldConfigReg);
-    _config.adcRange = oldRange;
-    _currentLsb = oldCurrentLsb;
-    _shuntCal = oldShuntCal;
-    _calibrationClamped = oldClamped;
-    _maxCurrentExceedsShuntRange = oldMaxCurrentExceedsRange;
-    _calibrationPlan = oldPlan;
     _markHardwareDirty(cmd::REG_SHUNT_CAL, st);
     if (!rollback.ok()) {
       _markHardwareDirty(cmd::REG_CONFIG, rollback);
     }
     return st;
-  } else {
-    _config.adcRange = range;
-    _currentLsb = newCurrentLsb;
-    _shuntCal = newShuntCal;
-    _calibrationClamped = newClamped;
-    _maxCurrentExceedsShuntRange = newMaxCurrentExceedsRange;
-    _calibrationPlan = newPlan;
-    _clearHardwareDirty();
-    if (range != oldRange) {
-      _markThresholdsDirty();
-      ++_configurationGeneration;
-      if (_configurationGeneration == 0) ++_configurationGeneration;
-      _invalidateAccumulatorEpoch();
-    }
+  }
+
+  _config.adcRange = range;
+  _calibrationPlan = newPlan;
+  _currentLsb = _usesFixedCalibration ? _plannedCurrentLsbAmps() : legacyCurrentLsb;
+  _clearHardwareDirty();
+  if (range != oldRange) {
+    _markThresholdsDirty();
+    ++_configurationGeneration;
+    if (_configurationGeneration == 0) ++_configurationGeneration;
+    _invalidateAccumulatorEpoch();
   }
   return st;
 }
 
 Status INA228::setCalibration(float shuntOhm, float maxCurrentA) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2378,9 +2319,6 @@ Status INA228::setCalibration(float shuntOhm, float maxCurrentA) {
   _config.shuntResistanceOhm = shuntOhm;
   _config.maxExpectedCurrentA = maxCurrentA;
   _currentLsb = newCurrentLsb;
-  _shuntCal = newPlan.shuntCal;
-  _calibrationClamped = newPlan.clamped;
-  _maxCurrentExceedsShuntRange = newPlan.maxCurrentExceedsShuntRange;
   _calibrationPlan = newPlan;
   _clearHardwareDirty();
   _markThresholdsDirty();
@@ -2392,7 +2330,7 @@ Status INA228::setCalibration(float shuntOhm, float maxCurrentA) {
 
 Status INA228::setShuntTempCoeff(uint16_t ppmPerC) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2415,7 +2353,7 @@ Status INA228::setShuntTempCoeff(uint16_t ppmPerC) {
 
 Status INA228::setTempCompensation(bool enable) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2434,7 +2372,7 @@ Status INA228::setTempCompensation(bool enable) {
 
 Status INA228::setConversionDelay(uint8_t steps2ms) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2475,7 +2413,7 @@ Status INA228::pollApplyCalibration(uint32_t nowMs, uint8_t maxInstructions) {
 
 Status INA228::readDiagAlert(DiagAlert& out) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
 
   uint16_t raw = 0;
@@ -2489,7 +2427,7 @@ Status INA228::readDiagAlert(DiagAlert& out) {
 
 Status INA228::readDiagAlertRaw(uint16_t& raw) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   return _readDiagAlertTracked(raw);
 }
@@ -2524,7 +2462,7 @@ Status INA228::setAlertPolarity(bool activeHigh) {
 
 Status INA228::setShuntOvervoltageThreshold(float voltageV) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2535,7 +2473,7 @@ Status INA228::setShuntOvervoltageThreshold(float voltageV) {
 
 Status INA228::setShuntUndervoltageThreshold(float voltageV) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2546,7 +2484,7 @@ Status INA228::setShuntUndervoltageThreshold(float voltageV) {
 
 Status INA228::setBusOvervoltageThreshold(float voltageV) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2557,7 +2495,7 @@ Status INA228::setBusOvervoltageThreshold(float voltageV) {
 
 Status INA228::setBusUndervoltageThreshold(float voltageV) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2568,7 +2506,7 @@ Status INA228::setBusUndervoltageThreshold(float voltageV) {
 
 Status INA228::setTemperatureOverlimitThreshold(float tempC) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -2586,7 +2524,7 @@ Status INA228::setTemperatureOverlimitThreshold(float tempC) {
 
 Status INA228::setPowerOverlimitThreshold(float powerW) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status calStatus = _ensureCalibrated();
   if (!calStatus.ok()) return calStatus;
@@ -2643,14 +2581,14 @@ Status INA228::resetAccumulators() {
 
 Status INA228::readManufacturerId(uint16_t& id) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   return readReg16(cmd::REG_MANUFACTURER_ID, id);
 }
 
 Status INA228::readDeviceId(uint16_t& id) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   return readReg16(cmd::REG_DEVICE_ID, id);
 }
@@ -2797,7 +2735,7 @@ Status INA228::writeReg16(uint8_t reg, uint16_t value) {
 
 Status INA228::readRegister16(uint8_t reg, uint16_t& value) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   if (reg == cmd::REG_DIAG_ALRT) {
     return _readDiagAlertTracked(value);
@@ -2807,21 +2745,21 @@ Status INA228::readRegister16(uint8_t reg, uint16_t& value) {
 
 Status INA228::readRegister24(uint8_t reg, uint32_t& value) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   return readReg24(reg, value);
 }
 
 Status INA228::readRegister40(uint8_t reg, uint64_t& value) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   return readReg40(reg, value);
 }
 
 Status INA228::writeRegister16(uint8_t reg, uint16_t value) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   if (!_hardwareAccessAllowed()) {
     return _hardwareAccessBusyStatus();
@@ -2836,38 +2774,31 @@ Status INA228::writeRegister16(uint8_t reg, uint16_t value) {
     _invalidateTriggeredConversionTiming();
   }
   Status st = writeReg16(reg, value);
-  if (!st.ok() && _isThresholdRegister(reg)) {
-    // A failed threshold write may still have landed; the sticky advisory is
-    // the only way the owner learns the limit needs reapplying.
+  if (_isThresholdRegister(reg)) {
+    // Even a failed write may have reached the device.
     _markThresholdsDirty();
+    return st;
   }
-  if (!st.ok() &&
-      (reg == cmd::REG_DIAG_ALRT || reg == cmd::REG_CONFIG ||
-       reg == cmd::REG_SHUNT_CAL || reg == cmd::REG_ADC_CONFIG ||
-       reg == cmd::REG_SHUNT_TEMPCO)) {
-    _markHardwareDirty(reg, st);
-  } else if (st.ok() && reg == cmd::REG_DIAG_ALRT) {
+  const bool affectsConfig = reg == cmd::REG_CONFIG || reg == cmd::REG_SHUNT_CAL ||
+                             reg == cmd::REG_ADC_CONFIG || reg == cmd::REG_SHUNT_TEMPCO;
+  if (!st.ok()) {
+    if (affectsConfig || reg == cmd::REG_DIAG_ALRT) _markHardwareDirty(reg, st);
+    return st;
+  }
+  if (reg == cmd::REG_DIAG_ALRT) {
     _diagAlertConfigBits = value & cmd::DIAG_CONFIG_MASK;
     _config.alerts.latched = (value & cmd::DIAG_ALATCH) != 0;
     _config.alerts.conversionReady = (value & cmd::DIAG_CNVR) != 0;
     _config.alerts.slowAlert = (value & cmd::DIAG_SLOWALERT) != 0;
     _config.alerts.activeHigh = (value & cmd::DIAG_APOL) != 0;
-  } else if (st.ok() && softwareReset) {
+  } else if (softwareReset) {
     _invalidateAccumulatorEpoch();
-    _markConfigReplayDirty(
-        Status::Error(Err::HARDWARE_DIRTY, "Raw software reset write"));
-    _markCalibrationDirty(
-        Status::Error(Err::HARDWARE_DIRTY, "Raw software reset write"));
-    _markThresholdsDirty();
-  } else if (st.ok() && reg == cmd::REG_CONFIG &&
-             ((value & cmd::CONFIG_RSTACC) != 0)) {
-    _invalidateAccumulatorEpoch();
+    _markHardwareDirty(reg, Status::Error(Err::HARDWARE_DIRTY, "Raw software reset write"));
+  } else if (affectsConfig) {
+    if (reg == cmd::REG_CONFIG && (value & cmd::CONFIG_RSTACC) != 0) {
+      _invalidateAccumulatorEpoch();
+    }
     _markHardwareDirty(reg);
-  } else if (st.ok() && (reg == cmd::REG_CONFIG || reg == cmd::REG_SHUNT_CAL ||
-                         reg == cmd::REG_ADC_CONFIG || reg == cmd::REG_SHUNT_TEMPCO)) {
-    _markHardwareDirty(reg);
-  } else if (st.ok() && _isThresholdRegister(reg)) {
-    _markThresholdsDirty();
   }
   return st;
 }
@@ -2945,7 +2876,7 @@ Status INA228::_writeDiagAlertConfig(uint16_t configBits) {
 
 Status INA228::_setAlertConfigBit(uint16_t bit, bool enabled) {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
@@ -3029,7 +2960,7 @@ Status INA228::_ensureNormalI2cAllowed() const {
 
 Status INA228::_ensureMeasurementReadyForRead() {
   if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+    return NOT_INITIALIZED_STATUS;
   }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) {
@@ -3089,7 +3020,8 @@ Status INA228::_ensureCalibrated() const {
   if (!clean.ok()) {
     return clean;
   }
-  if (!std::isfinite(_currentLsb) || _currentLsb <= 0.0f || _shuntCal == 0) {
+  if (!std::isfinite(_currentLsb) || _currentLsb <= 0.0f ||
+      _calibrationPlan.shuntCal == 0) {
     return Status::Error(Err::INVALID_CONFIG, "Current calibration required");
   }
   return Status::Ok();
@@ -3228,17 +3160,6 @@ void INA228::_markHardwareDirty(uint8_t reg, const Status& cause) {
   if (reg == cmd::REG_ADC_CONFIG) {
     _invalidateTriggeredConversionTiming();
   }
-}
-
-void INA228::_markConfigReplayDirty(const Status& cause) {
-  _markHardwareDirty(cmd::REG_CONFIG, cause);
-  _markHardwareDirty(cmd::REG_ADC_CONFIG, cause);
-  _markHardwareDirty(cmd::REG_DIAG_ALRT, cause);
-  _markHardwareDirty(cmd::REG_SHUNT_TEMPCO, cause);
-}
-
-void INA228::_markCalibrationDirty(const Status& cause) {
-  _markHardwareDirty(cmd::REG_SHUNT_CAL, cause);
 }
 
 void INA228::_clearHardwareDirty() {

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PlatformIO adds build time and commit metadata only to project sources,
   allowing incremental builds to reuse the compiled framework.
 - Updated the project homepage, author and contact details.
+- Settings now read `SHUNT_CAL` and range warnings directly from the calibration
+  plan. Rebuild consumers with the updated header and driver together because
+  the private instance layout changed.
 - Excluded local ESP-IDF build output and contributor instructions from the
   PlatformIO package.
 
