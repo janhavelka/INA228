@@ -4895,6 +4895,240 @@ void test_diagnostic_event_acknowledgement_and_caller_timestamps_are_determinist
   TEST_ASSERT_EQUAL_HEX16(0u, events.newlyObservedEvents);
 }
 
+static void beginAccumulatorEpoch(INA228::INA228& dev, FakeBus& bus,
+                                  Mode mode = Mode::CONT_ALL) {
+  bus.autoClearAccumulatorReset = true;
+  Config cfg = makeCooperativeConfig(bus);
+  cfg.mode = mode;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  loadPositiveMeasurementRegisters(bus);
+  bus.reg40[cmd::REG_ENERGY] = 50;
+  bus.reg40[cmd::REG_CHARGE] = 40;
+}
+
+static void checkConvertedAccumulators(INA228::INA228& dev, FakeBus& bus,
+                                        uint16_t observed, uint16_t live) {
+  const bool energyValid = (observed & cmd::DIAG_ENERGYOF) == 0;
+  const bool chargeValid = (observed & cmd::DIAG_CHARGEOF) == 0;
+  clearReadHistory(bus);
+  double energy = -1.0;
+  double charge = -2.0;
+  const Status es = dev.readEnergy(energy);
+  const Status cs = dev.readCharge(charge);
+  TEST_ASSERT_TRUE(es.is(energyValid ? Err::OK : Err::ACCUMULATION_OVERFLOW));
+  TEST_ASSERT_TRUE(cs.is(chargeValid ? Err::OK : Err::ACCUMULATION_OVERFLOW));
+  TEST_ASSERT_TRUE(energyValid ? energy > 0.0 : energy == -1.0);
+  TEST_ASSERT_TRUE(chargeValid ? charge > 0.0 : charge == -2.0);
+  if (!energyValid) TEST_ASSERT_BITS_HIGH(cmd::DIAG_ENERGYOF, es.detail);
+  if (!chargeValid) TEST_ASSERT_BITS_HIGH(cmd::DIAG_CHARGEOF, cs.detail);
+  TEST_ASSERT_EQUAL_UINT32(2 + energyValid + chargeValid, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_UINT8(2, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+  TEST_ASSERT_EQUAL(energyValid, wasRegisterRead(bus, cmd::REG_ENERGY));
+  TEST_ASSERT_EQUAL(chargeValid, wasRegisterRead(bus, cmd::REG_CHARGE));
+
+  clearReadHistory(bus);
+  Measurement m{};
+  TEST_ASSERT_TRUE(dev.readMeasurement(m).ok());
+  TEST_ASSERT_EQUAL_UINT32(6 + energyValid + chargeValid, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_DIAG_ALRT, bus.readHistory[0]);
+  TEST_ASSERT_EQUAL(energyValid, wasRegisterRead(bus, cmd::REG_ENERGY));
+  TEST_ASSERT_EQUAL(chargeValid, wasRegisterRead(bus, cmd::REG_CHARGE));
+  TEST_ASSERT_TRUE(m.currentA > 0.0f && m.powerW > 0.0f);
+  TEST_ASSERT_TRUE(m.diagAlertValid);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | live, m.diagAlertRaw);
+  TEST_ASSERT_EQUAL((live & cmd::DIAG_ENERGYOF) != 0, m.energyOverflow);
+  TEST_ASSERT_EQUAL((live & cmd::DIAG_CHARGEOF) != 0, m.chargeOverflow);
+  TEST_ASSERT_EQUAL(energyValid, m.energyValid);
+  TEST_ASSERT_EQUAL(chargeValid, m.chargeValid);
+  if (energyValid) TEST_ASSERT_TRUE(m.energyJ == energy);
+  if (chargeValid) TEST_ASSERT_TRUE(m.chargeC == charge);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | live, bus.diagAlrt);
+}
+
+static void checkRawAccumulators(INA228::INA228& dev, FakeBus& bus,
+                                  uint16_t observed, uint16_t live) {
+  clearReadHistory(bus);
+  RawSample raw{};
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  TEST_ASSERT_EQUAL_UINT32(8, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_DIAG_ALRT, bus.readHistory[5]);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_ENERGY, bus.readHistory[6]);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_CHARGE, bus.readHistory[7]);
+  TEST_ASSERT_EQUAL_UINT64(50, raw.energy);
+  TEST_ASSERT_EQUAL_INT64(40, raw.charge);
+  TEST_ASSERT_TRUE(raw.diagAlertValid);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | live, raw.diagAlertRaw);
+  TEST_ASSERT_EQUAL((live & cmd::DIAG_ENERGYOF) != 0, raw.energyOverflow);
+  TEST_ASSERT_EQUAL((live & cmd::DIAG_CHARGEOF) != 0, raw.chargeOverflow);
+  TEST_ASSERT_EQUAL((observed & cmd::DIAG_ENERGYOF) == 0, raw.energyValid);
+  TEST_ASSERT_EQUAL((observed & cmd::DIAG_CHARGEOF) == 0, raw.chargeValid);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, bus.diagAlrt);
+}
+
+void test_accumulator_overflow_survives_raw_reads_in_either_order() {
+  static constexpr uint16_t flags[] = {
+      0, cmd::DIAG_ENERGYOF, cmd::DIAG_CHARGEOF,
+      cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF};
+  for (uint16_t observed : flags) {
+    for (int convertedFirst = 0; convertedFirst <= 1; ++convertedFirst) {
+      FakeBus bus;
+      INA228::INA228 dev;
+      beginAccumulatorEpoch(dev, bus);
+      bus.diagAlrt = cmd::DIAG_MEMSTAT | observed;
+      const uint32_t successes = dev.totalSuccess();
+      const uint32_t reads = bus.readCalls;
+      const uint32_t writes = bus.writeCalls;
+      if (convertedFirst) checkConvertedAccumulators(dev, bus, observed, observed);
+
+      checkRawAccumulators(dev, bus, observed, observed);
+      checkConvertedAccumulators(dev, bus, observed, 0);
+      checkRawAccumulators(dev, bus, observed, 0);
+      TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+      TEST_ASSERT_EQUAL_UINT32(bus.readCalls - reads, dev.totalSuccess() - successes);
+      TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    }
+  }
+}
+
+void test_accumulator_overflow_is_independent_of_acknowledgement_and_history() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus);
+  RawSample raw{};
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  bus.diagAlrt |= cmd::DIAG_CHARGEOF;
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  TEST_ASSERT_TRUE(!raw.energyValid && !raw.chargeValid);
+  TEST_ASSERT_TRUE(!raw.energyOverflow && raw.chargeOverflow);
+
+  const uint32_t before = bus.readCalls + bus.writeCalls;
+  TEST_ASSERT_TRUE(dev.acknowledgeDiagnosticEvents(cmd::DIAG_ENERGYOF).ok());
+  DiagAlertSnapshot snapshot{};
+  DiagnosticEvents events{};
+  TEST_ASSERT_TRUE(dev.getDiagAlertSnapshot(snapshot).ok());
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT | cmd::DIAG_CHARGEOF, snapshot.raw);
+  TEST_ASSERT_TRUE(dev.getDiagnosticEvents(events).ok());
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_CHARGEOF, events.stickyEvents);
+  TEST_ASSERT_EQUAL_UINT32(before, bus.readCalls + bus.writeCalls);
+  checkConvertedAccumulators(dev, bus, cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF, 0);
+
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startAccumulatorReset(1, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_EQUAL_UINT16(2, result.job.transfersCompleted);
+  TEST_ASSERT_TRUE(dev.getDiagnosticEvents(events).ok());
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_CHARGEOF, events.stickyEvents);
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  TEST_ASSERT_TRUE(raw.energyValid && raw.chargeValid);
+  TEST_ASSERT_TRUE(raw.energy == 0 && raw.charge == 0);
+
+  // The same event is still sticky, but this wrap belongs to a new epoch.
+  bus.diagAlrt |= cmd::DIAG_CHARGEOF;
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  double charge = -1.0;
+  TEST_ASSERT_TRUE(dev.readCharge(charge).is(Err::ACCUMULATION_OVERFLOW));
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  TEST_ASSERT_TRUE(dev.readCharge(charge).ok());
+  TEST_ASSERT_TRUE(charge == 0.0);
+}
+
+void test_accumulator_overflow_captured_during_configuration_verification() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus);
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(1, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  uint64_t value = 0;
+  clearReadHistory(bus);
+  TEST_ASSERT_TRUE(dev.readRegister40(cmd::REG_ENERGY, value).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, bus.readHistoryCount);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, bus.diagAlrt);
+  // Verifying again with a clear live bit must not restore the total.
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(2, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  checkConvertedAccumulators(dev, bus, cmd::DIAG_ENERGYOF, 0);
+}
+
+void test_accumulator_overflow_survives_destructive_transfer_failure() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus);
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  bus.consumeThenFailReadReg = cmd::REG_ENERGY;
+  bus.consumeThenFailReadMatch = bus.readMatchCount[cmd::REG_ENERGY] + 1;
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "energy timeout", 123);
+  RawSample raw = sentinelRawSample();
+  const Status st = dev.readRawSample(raw);
+  TEST_ASSERT_TRUE(st.is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_EQUAL_INT32(123, st.detail);
+  assertSentinelRawSample(raw);
+  TEST_ASSERT_EQUAL_HEX16(cmd::DIAG_MEMSTAT, bus.diagAlrt);
+  TEST_ASSERT_EQUAL_UINT32(1, dev.totalFailures());
+  checkConvertedAccumulators(dev, bus, cmd::DIAG_ENERGYOF, 0);
+}
+
+void test_accumulator_overflow_preserves_transport_math_and_mode_precedence() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus, Mode::CONT_SHUNT);
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  RawSample raw{};
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  TEST_ASSERT_TRUE(!raw.energyValid && raw.chargeValid);
+  double value = -1.0;
+  const uint32_t reads = bus.readCalls;
+  TEST_ASSERT_TRUE(dev.readEnergy(value).is(Err::ACCUMULATION_INVALID));
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.readCharge(value).ok());
+  TEST_ASSERT_TRUE(value > 0.0);
+
+  bus.diagAlrt |= cmd::DIAG_CHARGEOF;
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  clearReadHistory(bus);
+  queueNthReadFailure(bus, cmd::REG_DIAG_ALRT, 1);
+  value = -1.0;
+  TEST_ASSERT_TRUE(dev.readCharge(value).is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(dev.readCharge(value).is(Err::ACCUMULATION_OVERFLOW));
+  bus.diagAlrt |= cmd::DIAG_MATHOF | cmd::DIAG_CHARGEOF;
+  TEST_ASSERT_TRUE(dev.readCharge(value).is(Err::MATH_OVERFLOW));
+  TEST_ASSERT_TRUE(value == -1.0);
+  TEST_ASSERT_FALSE(wasRegisterRead(bus, cmd::REG_CHARGE));
+}
+
+void test_accumulator_overflow_reset_timeout_requires_recovery_and_new_epoch() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  beginAccumulatorEpoch(dev, bus);
+  bus.diagAlrt |= cmd::DIAG_ENERGYOF;
+  RawSample raw{};
+  TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startAccumulatorReset(1, id).ok());
+  TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 1).inProgress());
+  TEST_ASSERT_TRUE(dev.timeoutJob().is(Err::OPERATION_TIMEOUT));
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(result.job.effect == JobEffect::PARTIAL);
+  TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  double energy = -1.0;
+  const uint32_t reads = bus.readCalls;
+  TEST_ASSERT_TRUE(dev.readEnergy(energy).is(Err::ACCUMULATION_INVALID));
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  TEST_ASSERT_TRUE(dev.readEnergy(energy).ok());
+  TEST_ASSERT_TRUE(energy == 0.0);
+}
+
 void test_accumulator_epoch_requires_verified_reset_after_each_generation() {
   FakeBus bus;
   bus.autoClearAccumulatorReset = true;
@@ -5843,6 +6077,12 @@ int main() {
   RUN_TEST(test_active_job_excludes_other_hardware_apis_but_allows_cache_access);
   RUN_TEST(test_invalidate_and_configuration_guard_require_verified_reappearance);
   RUN_TEST(test_diagnostic_event_acknowledgement_and_caller_timestamps_are_deterministic);
+  RUN_TEST(test_accumulator_overflow_survives_raw_reads_in_either_order);
+  RUN_TEST(test_accumulator_overflow_is_independent_of_acknowledgement_and_history);
+  RUN_TEST(test_accumulator_overflow_captured_during_configuration_verification);
+  RUN_TEST(test_accumulator_overflow_survives_destructive_transfer_failure);
+  RUN_TEST(test_accumulator_overflow_preserves_transport_math_and_mode_precedence);
+  RUN_TEST(test_accumulator_overflow_reset_timeout_requires_recovery_and_new_epoch);
   RUN_TEST(test_accumulator_epoch_requires_verified_reset_after_each_generation);
   RUN_TEST(test_accumulator_reset_clears_obsolete_snapshot_evidence);
   RUN_TEST(test_accumulator_reset_cancel_and_ambiguous_write_require_resync);

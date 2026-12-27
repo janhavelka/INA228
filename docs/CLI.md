@@ -179,8 +179,9 @@ plausible current, power, energy, or charge output as valid if the firmware
 profile does not match the physical shunt.
 
 The fixed-unit planner checks positive current capacity at the programmed
-`SHUNT_CAL` scale. An `adcrange` change that makes this profile exceed the
-shunt or current-register range returns `INVALID_CONFIG` before any write.
+`SHUNT_CAL` scale. With the demo's strict `allowUnsafePlan = false` setting,
+an `adcrange` change that would exceed the shunt or current-register range
+returns `INVALID_CONFIG` before any write.
 
 ## Status-sensitive and raw access
 
@@ -202,6 +203,12 @@ The following operations therefore need deliberate use:
 - `raw` values are not automatically valid engineering results. In particular,
   ENERGY and CHARGE must be interpreted only when their printed validity flags
   are true. Accumulator mode, epoch, and overflow state still apply.
+- If `raw` reports `ENERGYOF` or `CHARGEOF`, a later `read` can show a clear
+  overflow bit and a false validity flag for that channel. In an otherwise
+  valid epoch, `energy` or `charge` still reports `ACCUMULATION_OVERFLOW` for
+  the affected channel unless a transport or math error takes precedence.
+  Use `rstacc` to reset **both** counters and verify a new epoch. An unseen
+  wrap can escape detection between transfers or if `reg40` clears the bit.
 
 `wreg16` is more dangerous than the read commands. It requires the literal,
 lowercase final token `confirm`, for example:

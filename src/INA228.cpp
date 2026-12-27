@@ -23,8 +23,10 @@ static constexpr uint64_t RESET_TOUCHED_REGISTER_MASK =
     (1ULL << cmd::REG_SUVL) | (1ULL << cmd::REG_BOVL) |
     (1ULL << cmd::REG_BUVL) | (1ULL << cmd::REG_TEMP_LIMIT) |
     (1ULL << cmd::REG_PWR_LIMIT);
+static constexpr uint16_t ACCUMULATOR_OVERFLOW_BITS =
+    cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF;
 static constexpr uint16_t DIAG_EVIDENCE_MASK =
-    cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF | cmd::DIAG_MATHOF |
+    ACCUMULATOR_OVERFLOW_BITS | cmd::DIAG_MATHOF |
     cmd::DIAG_TMPOL | cmd::DIAG_SHNTOL | cmd::DIAG_SHNTUL |
     cmd::DIAG_BUSOL | cmd::DIAG_BUSUL | cmd::DIAG_POL |
     cmd::DIAG_CNVRF;
@@ -565,6 +567,7 @@ Status INA228::bind(const Config& config) {
   _trigPending = false;
   _trigStartMs = 0;
   _accumulationReady = false;
+  _accumulatorOverflowMask = 0;
   _configurationGeneration = 0;
   _accumulatorGeneration = 0;
   _lastOkMs = 0;
@@ -1384,6 +1387,7 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
           cmd::CONFIG_ADCRANGE | cmd::CONFIG_RST | cmd::CONFIG_RSTACC);
       if (!st.ok()) return _failJob(st, false, nowMs);
       _accumulatorGeneration = _configurationGeneration;
+      _accumulatorOverflowMask = 0;
       _accumulationReady = true;
       _clearCapturedAccumulatorEvidence();
       return _finishJob(Status::Ok(), JobState::SUCCEEDED,
@@ -1521,6 +1525,7 @@ void INA228::end() {
   _trigPending = false;
   _trigStartMs = 0;
   _accumulationReady = false;
+  _accumulatorOverflowMask = 0;
   _currentLsb = 0.0f;
   _shuntCal = 0;
   _calibrationClamped = false;
@@ -1693,9 +1698,7 @@ Status INA228::readMeasurement(Measurement& out) {
     result.chargeOverflow = (diag & cmd::DIAG_CHARGEOF) != 0;
     result.mathOverflow = (diag & cmd::DIAG_MATHOF) != 0;
 
-    const bool mathOk = !result.mathOverflow;
-
-    if (energyCandidate && mathOk && !result.energyOverflow) {
+    if (energyCandidate && _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF).ok()) {
       // Read energy (40-bit, unsigned)
       uint64_t raw40 = 0;
       st = readReg40(cmd::REG_ENERGY, raw40);
@@ -1705,7 +1708,7 @@ Status INA228::readMeasurement(Measurement& out) {
       result.energyValid = true;
     }
 
-    if (chargeCandidate && mathOk && !result.chargeOverflow) {
+    if (chargeCandidate && _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF).ok()) {
       // Read charge (40-bit, signed)
       uint64_t raw40 = 0;
       st = readReg40(cmd::REG_CHARGE, raw40);
@@ -1765,13 +1768,13 @@ Status INA228::readRawSample(RawSample& out) {
   if (!st.ok()) return st;
   result.energy = raw40;
   result.energyValid = _ensureEnergyAccumulatorReadable().ok() &&
-                       !result.mathOverflow && !result.energyOverflow;
+                       _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF).ok();
 
   st = readReg40(cmd::REG_CHARGE, raw40);
   if (!st.ok()) return st;
   result.charge = _signExtend40(raw40);
   result.chargeValid = _ensureChargeAccumulatorReadable().ok() &&
-                       !result.mathOverflow && !result.chargeOverflow;
+                       _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF).ok();
 
   out = result;
   return Status::Ok();
@@ -1978,7 +1981,7 @@ Status INA228::readEnergy(double& out) {
   Status st = _readDiagAlertTracked(diag);
   if (!st.ok()) return st;
 
-  st = _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF, "Energy accumulator overflow");
+  st = _validateAccumulatorDiag(diag, cmd::DIAG_ENERGYOF);
   if (!st.ok()) {
     return st;
   }
@@ -2008,7 +2011,7 @@ Status INA228::readCharge(double& out) {
   Status st = _readDiagAlertTracked(diag);
   if (!st.ok()) return st;
 
-  st = _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF, "Charge accumulator overflow");
+  st = _validateAccumulatorDiag(diag, cmd::DIAG_CHARGEOF);
   if (!st.ok()) {
     return st;
   }
@@ -2902,6 +2905,11 @@ void INA228::_captureDiagAlert(uint16_t raw) {
 }
 
 void INA228::_captureDiagAlert(uint16_t raw, uint32_t observedAtMs) {
+  // Reading either accumulator can clear its live bit even if the transfer
+  // fails. Remember fresh evidence independently of diagnostic acknowledgement.
+  if (_accumulationReady) {
+    _accumulatorOverflowMask |= raw & ACCUMULATOR_OVERFLOW_BITS;
+  }
   const bool hadSnapshot = _diagAlertSnapshot.valid;
   const uint16_t preservedEvidence =
       _diagAlertSnapshot.valid ? (_diagAlertSnapshot.raw & DIAG_EVIDENCE_MASK) : 0;
@@ -3154,18 +3162,18 @@ Status INA228::_readAndValidateMathDiag(uint16_t& raw) {
   return Status::Ok();
 }
 
-Status INA228::_validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit,
-                                        const char* overflowMsg) const {
-  const uint16_t accumulatorFlags =
-      raw & (cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF | cmd::DIAG_MATHOF);
+Status INA228::_validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit) const {
   if ((raw & cmd::DIAG_MATHOF) != 0) {
     return Status::Error(Err::MATH_OVERFLOW,
                          "MATHOF latched; trigger conversion or reset accumulators",
-                         static_cast<int32_t>(accumulatorFlags));
+                         raw & (ACCUMULATOR_OVERFLOW_BITS | cmd::DIAG_MATHOF));
   }
-  if ((raw & overflowBit) != 0) {
-    return Status::Error(Err::ACCUMULATION_OVERFLOW, overflowMsg,
-                         static_cast<int32_t>(accumulatorFlags));
+  if ((_accumulatorOverflowMask & overflowBit) != 0) {
+    return Status::Error(Err::ACCUMULATION_OVERFLOW,
+                         overflowBit == cmd::DIAG_ENERGYOF
+                             ? "Energy accumulator overflow"
+                             : "Charge accumulator overflow",
+                         _accumulatorOverflowMask);
   }
   return Status::Ok();
 }
@@ -3204,8 +3212,8 @@ void INA228::_clearCapturedAccumulatorEvidence() {
     return;
   }
   _diagAlertSnapshot.raw &=
-      static_cast<uint16_t>(~(cmd::DIAG_CNVRF | cmd::DIAG_ENERGYOF |
-                             cmd::DIAG_CHARGEOF | cmd::DIAG_MATHOF));
+      static_cast<uint16_t>(~(cmd::DIAG_CNVRF | ACCUMULATOR_OVERFLOW_BITS |
+                             cmd::DIAG_MATHOF));
   parseDiagAlert(_diagAlertSnapshot.raw, _diagAlertSnapshot.diag);
 }
 

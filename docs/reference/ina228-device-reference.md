@@ -227,6 +227,16 @@ addresses.
   mode/timing, or temperature compensation creates a new accumulation epoch.
   Energy/charge conversion remains invalid until a verified accumulator-reset
   sequence establishes coherent scale and mode assumptions.
+- In a valid epoch, every successful diagnostic capture, including during
+  configuration verification, records observed `ENERGYOF` and `CHARGEOF`
+  independently. Reading an accumulator clears its hardware bit (SLYS021A
+  Table 7-16). The wrap described in §8.1.2 still interrupts that channel's
+  total since reset. The driver retains this fact across diagnostic
+  acknowledgement and later read failures. Only verified `RSTACC` readback
+  starts a new readable epoch. Unacknowledged events can outlive that epoch.
+- Diagnostic and accumulator reads are separate transfers. A wrap between
+  them, or one consumed by a direct register read before diagnostic capture,
+  can go undetected. The driver cannot reconstruct missed counts.
 - High-voltage capability is an IC input rating. Board design, isolation,
   fusing, shunt dissipation, grounding, and operator safety remain system
   responsibilities.

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An observed ENERGY or CHARGE wrap now invalidates that channel until a
+  verified accumulator reset, even after a raw read clears the hardware bit
+  or the application acknowledges the event. Sample overflow flags still
+  reflect the current diagnostic read.
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 - Stop recompiling the framework on every PlatformIO build: `generate_version.py`

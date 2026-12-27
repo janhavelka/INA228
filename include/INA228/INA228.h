@@ -36,8 +36,8 @@ struct Measurement {
   double chargeC = 0.0;        ///< Accumulated charge in coulombs
   bool energyValid = false;    ///< True when energyJ is valid for this read
   bool chargeValid = false;    ///< True when chargeC is valid for this read
-  bool energyOverflow = false; ///< ENERGYOF was observed before accumulator read
-  bool chargeOverflow = false; ///< CHARGEOF was observed before accumulator read
+  bool energyOverflow = false; ///< ENERGYOF in this sample's DIAG_ALRT
+  bool chargeOverflow = false; ///< CHARGEOF in this sample's DIAG_ALRT
   bool mathOverflow = false;   ///< MATHOF was observed before accumulator read
   bool diagAlertValid = false; ///< True when diagAlertRaw came from DIAG_ALRT
   uint16_t diagAlertRaw = 0;   ///< DIAG_ALRT captured before accumulator reads
@@ -54,8 +54,8 @@ struct RawSample {
   int64_t charge = 0;   ///< Raw charge (40-bit, signed)
   bool energyValid = false;    ///< True when raw energy is valid for this read
   bool chargeValid = false;    ///< True when raw charge is valid for this read
-  bool energyOverflow = false; ///< ENERGYOF was observed before accumulator read
-  bool chargeOverflow = false; ///< CHARGEOF was observed before accumulator read
+  bool energyOverflow = false; ///< ENERGYOF in this sample's DIAG_ALRT
+  bool chargeOverflow = false; ///< CHARGEOF in this sample's DIAG_ALRT
   bool mathOverflow = false;   ///< MATHOF was observed before accumulator read
   bool diagAlertValid = false; ///< True when diagAlertRaw came from DIAG_ALRT
   uint16_t diagAlertRaw = 0;   ///< DIAG_ALRT captured before accumulator reads
@@ -350,6 +350,7 @@ public:
   Status startReset(uint32_t requestToken, uint32_t& operationId);
 
   /// Start staged accumulator reset and readback verification.
+  /// Only successful verification starts a new epoch free of prior wraps.
   /// @param requestToken Caller-defined correlation token
   /// @param operationId Receives the new driver-assigned operation identity
   /// @return Status::Ok() when started, or a precondition error
@@ -411,8 +412,9 @@ public:
   Status getDiagnosticEvents(DiagnosticEvents& out) const;
 
   /// Acknowledge retained event bits without reading DIAG_ALRT.
-  /// Clears matching preserved bits in DiagAlertSnapshot as well. Bits outside
-  /// the acknowledgeable event mask are ignored; latestRaw remains historical.
+  /// Clears matching preserved bits in DiagAlertSnapshot as well. This does
+  /// not restore a wrapped accumulator. Bits outside the acknowledgeable event
+  /// mask are ignored. latestRaw remains historical.
   /// @param mask DIAG_ALRT event bits to remove from sticky evidence
   /// @return Status::Ok()
   Status acknowledgeDiagnosticEvents(uint16_t mask);
@@ -571,9 +573,10 @@ public:
   /// read time; they do not guarantee freshness since the previous call. While
   /// a driver-tracked triggered conversion is pending, this returns
   /// MEASUREMENT_NOT_READY and leaves @p out unchanged. ENERGY and CHARGE are
-  /// reported only when their validity flags are true; otherwise the fields are
-  /// not valid accumulator data. Converted current, power, energy, and charge
-  /// fields require valid calibration. This call preserves DIAG_ALRT evidence
+  /// reported only when their validity flags are true. After observing a wrap,
+  /// the driver skips that register and keeps its validity flag false until
+  /// verified accumulator reset. The other channels remain available subject
+  /// to their own checks. This call preserves DIAG_ALRT evidence
   /// before accumulator reads, but those status-sensitive reads may still clear
   /// hardware flags according to the datasheet.
   /// @note DIAG_ALRT.MATHOF is not cleared by reading DIAG_ALRT. A
@@ -591,9 +594,10 @@ public:
   /// MEASUREMENT_NOT_READY and leaves @p out unchanged. ENERGY and CHARGE
   /// register values are accompanied by validity and overflow flags because
   /// accumulator reads can clear overflow evidence. This diagnostic/raw call
-  /// preserves the DIAG_ALRT snapshot it consumes, then reads raw accumulators;
-  /// raw ENERGY/CHARGE fields may be invalid when their validity flags are
-  /// false.
+  /// preserves DIAG_ALRT and reads both raw accumulators even after overflow.
+  /// A clear overflow flag describes this sample only. An earlier observed
+  /// wrap keeps the affected validity flag false until verified accumulator
+  /// reset. A wrap between diagnostic and register reads can go undetected.
   /// @param out RawSample structure
   /// @return Status::Ok() on success
   Status readRawSample(RawSample& out);
@@ -734,19 +738,21 @@ public:
 
   /// Read accumulated energy in joules (requires calibration and valid continuous accumulation)
   /// @note Returns MEASUREMENT_NOT_READY while a triggered conversion is pending.
-  /// @note Returns ACCUMULATION_INVALID outside valid continuous accumulation
-  /// conditions, ACCUMULATION_OVERFLOW when ENERGYOF is observed, and
-  /// MATH_OVERFLOW when MATHOF is observed.
-  /// @param out Energy (J)
+  /// @note Returns ACCUMULATION_INVALID outside valid continuous accumulation.
+  /// Observed ENERGYOF causes ACCUMULATION_OVERFLOW until verified accumulator
+  /// reset, even after the live flag clears. A diagnostic transfer failure or
+  /// live MATHOF (MATH_OVERFLOW) takes precedence.
+  /// @param out Energy (J). Unchanged on failure.
   /// @return Status::Ok() on success
   Status readEnergy(double& out);
 
   /// Read accumulated charge in coulombs (requires calibration and valid continuous accumulation)
   /// @note Returns MEASUREMENT_NOT_READY while a triggered conversion is pending.
-  /// @note Returns ACCUMULATION_INVALID outside valid continuous accumulation
-  /// conditions, ACCUMULATION_OVERFLOW when CHARGEOF is observed, and
-  /// MATH_OVERFLOW when MATHOF is observed.
-  /// @param out Charge (C)
+  /// @note Returns ACCUMULATION_INVALID outside valid continuous accumulation.
+  /// Observed CHARGEOF causes ACCUMULATION_OVERFLOW until verified accumulator
+  /// reset, even after the live flag clears. A diagnostic transfer failure or
+  /// live MATHOF (MATH_OVERFLOW) takes precedence.
+  /// @param out Charge (C). Unchanged on failure.
   /// @return Status::Ok() on success
   Status readCharge(double& out);
 
@@ -1018,9 +1024,10 @@ public:
   /// This bounded synchronous convenience drives the same two-transfer
   /// cooperative operation: one CONFIG.RSTACC write and one readback verifying
   /// that RSTACC self-cleared. Successful verification establishes a new zero
-  /// accumulator epoch immediately for the current configuration generation
-  /// and clears obsolete conversion-ready/accumulator-overflow snapshot bits;
-  /// sticky DiagnosticEvents history remains until acknowledged.
+  /// accumulator epoch immediately for the current configuration generation.
+  /// It clears both channels' prior wrap state and obsolete conversion-ready
+  /// and accumulator-overflow snapshot bits. Sticky DiagnosticEvents history
+  /// remains until acknowledged.
   /// Without Config::nowMs, this convenience does not use the zero clock
   /// fallback to resolve an unrelated deferred triggered-conversion origin.
   /// Use startAccumulatorReset()/pollJob()/takeJobResult() when the owner must
@@ -1062,9 +1069,9 @@ public:
 
   /// Read a 40-bit register using tracked transport.
   ///
-  /// Diagnostic/service access only. ENERGY/CHARGE reads can affect overflow
-  /// evidence. This raw helper does not pre-read or preserve DIAG_ALRT; use
-  /// typed APIs or explicitly read DIAG_ALRT first when evidence matters.
+  /// Diagnostic/service access only. This helper reads no DIAG_ALRT snapshot.
+  /// ENERGY/CHARGE reads can clear an unseen overflow bit. They cannot restore
+  /// a total already known to have wrapped.
   /// @param reg Register address
   /// @param value Receives the big-endian 40-bit register value
   /// @return Status::Ok(), or a transport/precondition error
@@ -1217,8 +1224,7 @@ private:
   Status _ensureEnergyAccumulatorReadable() const;
   Status _ensureChargeAccumulatorReadable() const;
   Status _readAndValidateMathDiag(uint16_t& raw);
-  Status _validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit,
-                                  const char* overflowMsg) const;
+  Status _validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit) const;
   bool _triggerDeadlineElapsed(uint32_t nowMs) const;
   void _markTriggeredConversionStarted();
   void _invalidateTriggeredConversionTiming();
@@ -1313,6 +1319,7 @@ private:
 
   // Accumulator validity tracking
   bool _accumulationReady = false;
+  uint16_t _accumulatorOverflowMask = 0;  ///< Wraps observed in the current epoch
   uint32_t _configurationGeneration = 0;
   uint32_t _accumulatorGeneration = 0;
 

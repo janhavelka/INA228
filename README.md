@@ -219,14 +219,30 @@ Legacy float calibration compares the request against the positive limit at
 the converted scale. It allows two LSBs for its `2^19` design convention and
 float rounding. Fixed-unit plans use the strict limit.
 
-Current, power, energy, charge, and power-threshold conversions are unavailable
-without valid calibration. Changing range, calibration, mode/timing, triggered
-operation, temperature-compensation state, or resetting the device invalidates
-the accumulator epoch until the required reset/verified sequence establishes a
-new coherent scale. A verified accumulator reset also removes obsolete
-conversion-ready and accumulator-overflow bits from the latest diagnostic
-snapshot. Sticky diagnostic event history remains available until explicitly
-acknowledged.
+Current, power, energy, charge, and power-threshold conversions require valid
+calibration.
+
+## Accumulator validity
+
+Start a new accumulation epoch with a verified `resetAccumulators()` or
+`startAccumulatorReset()` job after initialization, recovery, a trigger, a
+device reset or a change to range, calibration, conversion mode, timing or
+temperature compensation. Charge requires continuous shunt conversion.
+Energy also requires bus conversion.
+
+Once the driver observes `ENERGYOF` or `CHARGEOF`, the affected total stays
+invalid until the next verified accumulator reset. An otherwise eligible
+`readEnergy()` or `readCharge()` returns `ACCUMULATION_OVERFLOW` for that
+channel. The other channel can still be valid. Acknowledging a diagnostic
+event cannot restore a total. A verified reset clears both totals and the
+obsolete snapshot bits while retaining unacknowledged event history.
+
+Always check `energyValid` and `chargeValid` on aggregate reads.
+`readMeasurement()` skips known wrapped totals. `readRawSample()` still
+returns the raw counts and can clear the hardware flags. Both calls report
+the overflow bits seen in that sample, so a clear bit can accompany an
+invalid total. A wrap can escape detection between I²C transfers or when
+`readRegister40()` clears a flag before the driver observes it.
 
 ## Identity and diagnostics
 
