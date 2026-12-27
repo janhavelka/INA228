@@ -2,7 +2,76 @@
 
 2026-12-25 · [`main` at `cc157b099e2b`](https://github.com/janhavelka/INA228/commit/cc157b099e2b976844f005f5b711823960893127)
 
-**2 confirmed functional bugs.**
+**One confirmed calibration bug and one conditional risk when mixing raw and
+converted reads.** Both observations reproduced. The original
+[two-bug classification](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/docs/functional-audit-2026-12-25.md)
+overstates what the accumulator API guarantees.
+
+## Independent review on 2026-12-27
+
+The driver, public headers and tests at `5355e71` matched the audited revision.
+All 138 native tests passed with `.\scripts\pio.cmd test -e native`.
+A separate C++17 probe used the unmodified driver
+and the [native fake bus](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/test/test_basic.cpp#L277-L351)
+to exercise the sequences below. No physical clipping or rollover was measured.
+Device references use the [TI INA228 datasheet, SLYS021A, Rev. A, May 2022](https://www.ti.com/lit/ds/symlink/ina228.pdf).
+
+### 1. Keep as a medium-severity calibration defect
+
+The [calibration contract](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/README.md#L209-L213)
+requires explicit opt-in for an unsafe plan. In the reported case the shunt
+drop is only 50 µV. The limiting factor is the signed 20-bit `CURRENT` register
+(TI Table 7-12 and §8.1.2, equations 2–4). With `SHUNT_CAL = 1`, the maximum
+positive code gives `524287 × 1.52587890625 nA ≈ 0.79999847 mA`.
+Injecting that code into the fake bus confirmed the converted limit.
+
+The [planner rounds to whole nanoamps](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/src/INA228.cpp#L414-L443)
+before checking capacity. This can change the decision in either direction.
+All three calls used `MV_163_84` and `allowUnsafePlan = false`.
+
+| Shunt | Maximum | LSB selection | SHUNT_CAL | Positive limit | Planner result |
+| ---: | ---: | --- | ---: | ---: | --- |
+| 50 mΩ | 1 mA | Explicit 2 nA | 1 | 0.799998 mA | Incorrectly accepted |
+| 50 mΩ | 1 mA | From maximum current | 2 | 1.599997 mA | Correctly accepted |
+| 13.3 mΩ | 6 mA | Explicit 12 nA | 2 | 6.015026 mA | Incorrectly rejected |
+
+For the rejected case, a second call with opt-in exposed a reported limit of
+only 5 mA. Calculate capacity from the programmed scale before rounding the
+display fields. Test all three cases. The first should return `INVALID_CONFIG`
+by default. With opt-in it should report `representableCurrentMilliAmps = 0`
+(whole mA) and `maxCurrentExceedsCurrentRegister = true`.
+
+### 2. Narrow to a risk for callers tracking totals since reset
+
+The [raw read contract](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/include/INA228/INA228.h#L583-L596)
+warns that reading the accumulators can clear evidence. The
+[scalar contract](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/include/INA228/INA228.h#L732-L748)
+specifies an error when the corresponding overflow bit is observed. TI Table
+7-16 specifies that reading each accumulator clears its own bit. Section 8.1.2
+describes rollover. The API makes no promise to reject every later read until
+reset.
+
+After a verified accumulator reset in `CONT_ALL` with `makeCooperativeConfig`,
+the probe set `ENERGY = 50` and `CHARGE = 40` and tested all four combinations
+of overflow bits. The table shows the sequence with both bits set.
+
+| Read order | Result |
+| --- | --- |
+| Before the raw read | Both scalar calls returned `ACCUMULATION_OVERFLOW`. [`readMeasurement()`](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/src/INA228.cpp#L1681-L1712) marked both fields invalid. The bits stayed set. |
+| `readRawSample()` | Both overflow flags were true and both validity flags were false. Reading the registers cleared the live bits. |
+| Subsequent reads, no reset | Both scalars returned `OK`. The next converted and raw samples marked both fields valid. The diagnostic snapshot still held `0x0C01`. |
+
+With one bit set, only that channel was affected. With neither set, both
+channels stayed valid. Callers tracking totals since reset should record any
+wrap reported by the raw read. A later `OK` cannot establish continuity.
+
+The proposed rejection until verified reset would strengthen the API. It
+would need separate per-channel state
+because [acknowledgement clears saved evidence](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/src/INA228.cpp#L993-L1005)
+and [sticky events survive reset](https://github.com/janhavelka/INA228/blob/5355e71b02f72d82bdef63e8a35df9ed00be34e2/test/test_basic.cpp#L4835-L4875).
+
+<details>
+<summary>Original audit evidence, severity ratings and proposed fixes</summary>
 
 ## Scope and evidence
 
@@ -39,3 +108,5 @@ Compiled the unmodified driver with g++ in C++17 mode against a focused probe us
 **Recommended fix** Invalidate each affected accumulator for the current accumulation epoch when overflow is observed, independent of diagnostic-history acknowledgement. Clear that validity state only after a verified accumulator reset. Apply the same validity check to scalar and aggregate reads.
 
 **Regression test** Use the fake bus to set both overflow bits and wrapped values after a verified reset. Read the raw sample, confirm it clears hardware flags, then require both scalar reads to reject and aggregate validity flags to remain false until a verified reset.
+
+</details>

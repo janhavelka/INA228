@@ -23,6 +23,8 @@ guidance, vendor reference material, and dated validation/release evidence.
 
 - [Validation status](validation/validation-status.md) - current evidence level
   and claim policy.
+- [Functional audit review](functional-audit-2026-12-25.md) - calibration range
+  checks and the effect of raw reads on accumulator overflow reporting.
 - [Hardware evidence summary](validation/hardware-evidence.md) - dated HIL runs
   and why each one is partial evidence only.
 - [Hardware validation procedure](validation/hardware-validation-procedure.md)
