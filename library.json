@@ -50,6 +50,7 @@
       ".pio",
       ".vscode",
       "docs/doxygen",
+      "docs/prompts",
       "docs/reference/vendor",
       "docs/validation/hardware",
       "scripts",
