@@ -169,9 +169,9 @@ struct Config {
 
   // === Calibration ===
   CalibrationConfig calibration{};          ///< Preferred fixed-unit calibration contract
-  /// Legacy calibration also rejects plans whose rounded milliamp request
-  /// exceeds the integer plan's representable CURRENT limit. Use fixed-unit
-  /// calibration with an explicit unsafe-plan opt-in when intentionally needed.
+  /// Legacy calibration compares maxExpectedCurrentA with the positive
+  /// CURRENT limit at the converted scale, allowing two LSBs for the 2^19
+  /// design convention and float rounding. Fixed-unit limits are strict.
   float shuntResistanceOhm = 0.0f;      ///< Installed Kelvin-sensed shunt value in ohms (0 = uncalibrated)
   float maxExpectedCurrentA = 0.0f;     ///< CURRENT_LSB design point in amps (0 = uncalibrated)
 

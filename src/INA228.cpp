@@ -393,13 +393,14 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
       requestedShuntMicrovolts > plan.shuntFullScaleMicrovolts;
 
   const uint32_t rangeMultiplier = range == AdcRange::MV_40_96 ? 4U : 1U;
-  double requestedCal = cmd::SHUNT_CAL_FACTOR *
-      (static_cast<double>(selectedNanoAmps) * 1.0e-9) *
-      (static_cast<double>(config.shuntMicroOhms) * 1.0e-6) *
-      rangeMultiplier;
-  if (!std::isfinite(requestedCal) || requestedCal <= 0.0) {
-    return Status::Error(Err::INVALID_PARAM, "Calibration is out of range");
-  }
+  const uint64_t scaledShuntMicroOhms =
+      static_cast<uint64_t>(config.shuntMicroOhms) * rangeMultiplier;
+  // Keep equation 2 in nA and micro-ohms. The divisor (9765625 / 128)
+  // and every unclamped input product are exact in double, so ceil cannot
+  // advance an integral SHUNT_CAL due to intermediate unit conversions.
+  static constexpr double NA_UOHM_PER_CAL = 1.0e15 / cmd::SHUNT_CAL_FACTOR;
+  double requestedCal =
+      static_cast<double>(selectedNanoAmps) * scaledShuntMicroOhms / NA_UOHM_PER_CAL;
   if (requestedCal > cmd::MASK_SHUNT_CAL) {
     plan.clamped = true;
     requestedCal = cmd::MASK_SHUNT_CAL;
@@ -414,10 +415,7 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
   plan.shuntCal = static_cast<uint16_t>(rounded) & cmd::MASK_SHUNT_CAL;
 
   const double effectiveNanoAmps =
-      (static_cast<double>(plan.shuntCal) * 1.0e9) /
-      (cmd::SHUNT_CAL_FACTOR *
-       (static_cast<double>(config.shuntMicroOhms) * 1.0e-6) *
-       rangeMultiplier);
+      plan.shuntCal * NA_UOHM_PER_CAL / scaledShuntMicroOhms;
   if (!std::isfinite(effectiveNanoAmps) || effectiveNanoAmps <= 0.0 ||
       effectiveNanoAmps > std::numeric_limits<uint32_t>::max()) {
     return Status::Error(Err::INVALID_PARAM, "Effective CURRENT_LSB is out of range");
@@ -429,8 +427,7 @@ Status INA228::calculateCalibration(const CalibrationConfig& config,
   // 10^9 / SHUNT_CAL_FACTOR = 625 / 8192. Floor only the final capacity.
   const uint64_t capacityNumerator =
       static_cast<uint64_t>(plan.shuntCal) * MAX_CURRENT_CODE * 625ULL;
-  const uint64_t capacityDenominator =
-      static_cast<uint64_t>(config.shuntMicroOhms) * rangeMultiplier * 8192ULL;
+  const uint64_t capacityDenominator = scaledShuntMicroOhms * 8192ULL;
   plan.representableCurrentMilliAmps =
       static_cast<uint32_t>(capacityNumerator / capacityDenominator);
   plan.maxCurrentExceedsCurrentRegister =

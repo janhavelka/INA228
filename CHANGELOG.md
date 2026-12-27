@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed-unit calibration now checks the positive CURRENT limit at the
   programmed `SHUNT_CAL` scale. Rounding the effective LSB to whole nA
   previously accepted some undersized plans and rejected some valid ones.
+  Exact register values now stay unchanged when rounding upward, and exact
+  half-nA reporting ties round up.
 
 ## [3.0.4] - 2026-09-12
 

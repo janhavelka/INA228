@@ -3486,6 +3486,8 @@ void test_fixed_calibration_capacity_uses_programmed_scale_before_rounding() {
       {50000,  1,  0, AdcRange::MV_163_84, 2,  3,  1, false},
       { 5500, 11, 21, AdcRange::MV_163_84, 2, 28, 14, false},
       { 5500, 11, 21, AdcRange::MV_40_96,  6, 21, 10, true},
+      // Exactly 4882812.5 nA after programming. Report the tie rounded up.
+      {257, 1, 4882813, AdcRange::MV_163_84, 16448, 4882813, 2559995, false},
   };
   for (const auto& c : cases) {
     CalibrationConfig cfg{};
@@ -3527,6 +3529,21 @@ void test_fixed_calibration_capacity_uses_programmed_scale_before_rounding() {
   TEST_ASSERT_TRUE(plan.clamped);
   TEST_ASSERT_EQUAL_UINT16(cmd::MASK_SHUNT_CAL, plan.shuntCal);
   TEST_ASSERT_EQUAL_UINT32(1310677500, plan.representableCurrentMilliAmps);
+}
+
+void test_fixed_calibration_preserves_exact_shunt_cal_in_both_ranges() {
+  // 131 mA selects 250 nA. Equation 2 gives exactly 256 before ADCRANGE.
+  const CalibrationConfig cfg{78125, CalibrationMode::FROM_MAXIMUM_CURRENT, 131};
+  const AdcRange ranges[] = {AdcRange::MV_163_84, AdcRange::MV_40_96};
+  for (AdcRange range : ranges) {
+    CalibrationPlan plan{};
+    TEST_ASSERT_TRUE(INA228::INA228::calculateCalibration(cfg, range, plan).ok());
+    TEST_ASSERT_EQUAL_UINT16(range == AdcRange::MV_163_84 ? 256 : 1024, plan.shuntCal);
+    TEST_ASSERT_EQUAL_UINT32(250, plan.selectedCurrentLsbNanoAmps);
+    TEST_ASSERT_EQUAL_UINT32(250, plan.effectiveCurrentLsbNanoAmps);
+    TEST_ASSERT_FALSE(plan.quantized);
+    TEST_ASSERT_EQUAL_UINT32(131, plan.representableCurrentMilliAmps);
+  }
 }
 
 void test_fixed_calibration_shortfall_requires_opt_in_before_binding() {
@@ -6052,6 +6069,7 @@ int main() {
   RUN_TEST(test_legacy_calibration_accepts_well_formed_bindings_and_rejects_real_shortfall);
   RUN_TEST(test_fixed_calibration_plans_cover_tunnelmonitor_profile_and_strict_limits);
   RUN_TEST(test_fixed_calibration_capacity_uses_programmed_scale_before_rounding);
+  RUN_TEST(test_fixed_calibration_preserves_exact_shunt_cal_in_both_ranges);
   RUN_TEST(test_fixed_calibration_shortfall_requires_opt_in_before_binding);
   RUN_TEST(test_fixed_range_shortfall_preserves_plan_and_accumulator_epoch);
   RUN_TEST(test_identity_parser_splits_die_and_revision_strictly);

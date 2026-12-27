@@ -144,7 +144,9 @@ struct DiagAlertSnapshot {
   uint32_t capturedMs = 0;  ///< Owner poll/hook capture time; zero is valid or unavailable by context
 };
 
-/// @brief Deterministic fixed-unit SHUNT_CAL plan.
+/// @brief SHUNT_CAL plan with fixed-unit reporting.
+/// Fixed-unit requests use the programmed scale for capacity. Legacy float
+/// plans report capacity from rounded nA and check admission in amperes.
 struct CalibrationPlan {
   uint16_t shuntCal = 0;                 ///< Planned SHUNT_CAL register value
   uint32_t selectedCurrentLsbNanoAmps = 0; ///< Requested/selected CURRENT_LSB
@@ -865,9 +867,9 @@ public:
   /// maximum expected current, and CURRENT_LSB used for current, power, energy,
   /// and charge conversion.
   ///
-  /// Cache and scaling update only after the register write succeeds. If the
-  /// computed SHUNT_CAL value clamps, currentLsb() reflects the clamped value
-  /// and SettingsSnapshot::calibrationClamped is set.
+  /// This legacy setter rejects clamping and range violations before I2C.
+  /// Rebind to change a fixed-unit configuration. Cache and scaling update
+  /// only after the register write succeeds.
   ///
   /// A successful calibration change invalidates accumulation readiness and
   /// marks SettingsSnapshot::thresholdsDirty so engineering-unit thresholds can
