@@ -8,7 +8,7 @@ Generated per-run reports and raw serial transcripts are not kept in the
 repository. The durable, claim-relevant facts from each reviewed run are the
 table rows below.
 
-## Current v3 Migration Evidence
+## Historical v3 migration runs
 
 On 2026-07-31, physical board serial `24:58:7C:DB:DB:AC` was addressed initially
 as COM3 and re-enumerated as COM4 after the ESP32-S3 USB boot reset. Runtime
@@ -27,7 +27,7 @@ measurements, controlled MCU/INA228 power cycling, the alternate low-current
 profile needed to exercise ADCRANGE=1 physically, ESP32-S2/ESP-IDF physical
 runs, or a clean 8-hour soak. It is not release-grade hardware validation.
 
-## Later v3.0.3-era evidence
+## v3.0.3 development runs
 
 These 2026-08-04 Arduino ESP32-S3 runs used the same low-voltage COM21 fixture.
 Their temporary ignored reports and transcripts were removed after review.
@@ -43,8 +43,9 @@ behavior.
 
 ## Historical v2 Evidence
 
-All entries below predate the v3 cooperative owner contract. They are historical
-v2 evidence only and must not be cited as v3 hardware validation.
+These v2 runs used low-voltage Arduino ESP32-S3 hardware on COM21 with
+uncommitted changes. The listed commits identify the base revisions.
+These runs predate the cooperative v3 driver.
 
 Fixture: `INA228_0x41_low_voltage_no_fault_injection`.
 

@@ -1,8 +1,7 @@
 # INA228 Documentation
 
-The root `README.md` remains the main user-facing guide; public API details come
-from Doxygen comments in `include/INA228/`. This directory contains integration
-guidance, vendor reference material, and dated validation/release evidence.
+Start with the [driver guide](../README.md) for installation, calibration and
+the cooperative API. Public API contracts are in `include/INA228/`.
 
 ## Integration
 
@@ -17,14 +16,13 @@ guidance, vendor reference material, and dated validation/release evidence.
   register, scaling, timing, alert, and reset notes used by the driver.
 - [Application notes](reference/application-notes.md) - concise relevance notes
   for retained TI application-note PDFs.
-- `reference/vendor/` - vendor PDFs retained as source material.
+- `reference/vendor/` contains the source PDFs in a repository checkout.
+  The PlatformIO package omits them.
 
 ## Validation
 
-- [Validation status](validation/validation-status.md) - current evidence level
-  and claim policy.
-- [Functional audit review](functional-audit-2026-12-25.md) - calibration range
-  checks and the effect of raw reads on accumulator overflow reporting.
+- [Validation status](validation/validation-status.md) - dated software checks,
+  calibration and accumulator regression evidence, and hardware limitations.
 - [Hardware evidence summary](validation/hardware-evidence.md) - dated HIL runs
   and why each one is partial evidence only.
 - [Hardware validation procedure](validation/hardware-validation-procedure.md)

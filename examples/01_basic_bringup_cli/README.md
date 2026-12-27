@@ -27,8 +27,9 @@ These are application-owned reference settings in `examples/common/BoardConfig.h
 and `main.cpp`; the INA228 library does not configure pins or own `Wire`.
 Change them and rebuild when your board, address straps, shunt, or current range
 differs. On startup the example scans the bus and all valid INA228 addresses.
-If the device is not at `0x40`, use `addr 0x4x` followed by `init`, or
-`init 0x4x`.
+Startup and bare `init` try the selected address first. On failure they try
+another address only if exactly one healthy INA228 was found. Use an explicit
+command such as `init 0x41` to disable fallback.
 
 The example's startup recovery releases SDA/SCL as open-drain lines and bounds
 held-low waits. Its transport applies the configured timeout to every `Wire`
@@ -72,7 +73,7 @@ temp
 diagsnap
 ```
 
-Read the [status-sensitive and raw-access notes](../../docs/CLI.md#status-sensitive-and-raw-access)
+Read the [status-sensitive and raw-access notes](../../docs/CLI.md)
 before using `diag`, `diagraw`, arbitrary `reg*` commands, or `wreg16`.
 `wreg16` requires the literal trailing word `confirm` and can desynchronize the
 driver's cached configuration.
@@ -81,11 +82,11 @@ driver's cached configuration.
 
 The runner uses framed `hilrun` commands by default. After flashing firmware
 built from the tree you intend to validate, run the canonical `--profile arduino`
-invocation from the [HIL runner reference](../../docs/CLI.md#hil-runner); it is
+invocation from the [HIL runner reference](../../docs/CLI.md); it is
 not duplicated here so the two cannot drift.
 
 The `arduino` profile currently verifies `Arduino-ESP32: 3.3.11` and
 `ESP-IDF: v5.5.5` in the `version` response in addition to library version,
-commit, and clean/dirty status. See the [HIL runner reference](../../docs/CLI.md#hil-runner)
+commit, and clean/dirty status. See the [HIL runner reference](../../docs/CLI.md)
 for parser tests, other suites, framework-token overrides, soak options, and
 the distinction between frame statuses and runner verdicts.

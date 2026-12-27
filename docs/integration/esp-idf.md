@@ -13,15 +13,13 @@ and a native callback adapter. It contains no Arduino compatibility layer.
 
 ## Component use
 
-Add this repository as an ESP-IDF component or use `idf_component.yml`. The core
-requires C++17, and the component manifest declares `idf >= 6.0.0`; CI builds the
-native example against ESP-IDF v6.0.1. The example CMake project builds the library sources and public
-headers directly so CI can validate both ESP32-S2 and ESP32-S3.
+Place the repository under `components/INA228/` or add its root to
+`EXTRA_COMPONENT_DIRS`, as the native example does. The component requires
+C++17 and declares `idf >= 6.0.0`. CI builds the example with ESP-IDF v6.0.1
+for ESP32-S2 and ESP32-S3.
 
-The callback adapter should retain the IDF handles in application-owned context:
-
-The declarations below are an adapter sketch. The application provides the
-function bodies, bus lifetime, locking, timeout enforcement, and error mapping.
+Keep handles in application-owned context. In this sketch the application
+provides the callback bodies, locking, timeouts and error mapping.
 
 ```cpp
 struct Ina228TransportContext {
@@ -70,29 +68,26 @@ config.alerts.slowAlert = false;
 config.alerts.activeHigh = false;
 ```
 
-The values above illustrate the current TunnelMonitor electrical limits; they
-are not universal defaults. Select and validate the calibration against the
-actual shunt, ADC range, maximum current, and desired current LSB.
+This example uses 25 mΩ and 2.5 A. The supplied CLI uses 15 mΩ and 10 A.
+Select and validate the calibration against your shunt, ADC range and load.
 
 ## External owner lifecycle
 
-Use the cooperative API from the one task that owns the I2C bus:
+In the bus-owner task, keep `monitor` and `operationId` alive between calls.
+Bind once and start initialization with an application-supplied request token.
 
 ```cpp
+INA228::INA228 monitor;
 INA228::Status status = monitor.bind(config); // validates, zero I2C
 uint32_t operationId = 0;
 if (status.ok()) {
   status = monitor.startInitialize(requestToken, operationId); // zero I2C
 }
-
-// One owner activation, at most one callback.
-if (status.ok() || status.inProgress()) {
-  status = monitor.pollJob(nowMs, 1);
-}
-
-// A zero budget is valid and bus-silent; it can advance an elapsed wait gate.
-status = monitor.pollJob(nowMs, 0);
 ```
+
+Only after a successful start, call `monitor.pollJob(nowMs, 1)` once per
+activation. Repeat while the return status is `IN_PROGRESS`. A zero budget
+can advance a time gate without invoking a transport callback.
 
 The owner must maintain an operation deadline independently of the library.
 Before starting, use `getJobLimits()` to ensure the configured conversion wait
@@ -119,10 +114,11 @@ side-effecting transfer. `INDETERMINATE` also covers a destructive
 Reconcile through `invalidateHardwareState()` and verified
 reinitialization/readback under application policy.
 
-For normal measurement use `startInstantaneousSample()`. The returned sample is
-atomic and contains request/operation identity, configuration generation,
-valid-channel flags, fixed-unit values, raw data, and correlated diagnostics.
-Do not publish a partial or stale result.
+For a one-shot measurement use `startInstantaneousSample()` from shutdown
+or a continuous base mode. Check job success and `validChannels` before using
+the payload. A failed job can still carry diagnostic evidence. The trigger
+invalidates accumulation. For running totals, use continuous conversion and
+a verified accumulator reset, then read without triggering another sample.
 
 ## Status mapping
 
@@ -135,21 +131,20 @@ Map IDF failures as precisely as the active API permits:
 | definite data NACK | `I2C_NACK_DATA` |
 | NACK with phase unavailable | `I2C_NACK_UNKNOWN_PHASE` |
 | transfer timeout | `I2C_TIMEOUT` |
+| invalid argument | `INVALID_PARAM` |
 | arbitration/bus error | `I2C_BUS` |
 | other transport failure | `I2C_ERROR` with `esp_err_t` in `detail` |
 
-Do not map all `ESP_FAIL` values to address NACK unless the adapter has definite
-phase information. Initialization maps only definite address NACK during
-identity access to device-not-found semantics; timeout and bus faults remain
-distinguishable.
+Initialization maps an address NACK on the first manufacturer-ID read to
+`DEVICE_NOT_FOUND`. Later reads preserve the transport error. A generic
+`ESP_FAIL` alone cannot identify a NACK phase.
 
 With the ESP-IDF 6.x master-bus API used by the example,
 `ESP_ERR_INVALID_RESPONSE` is the documented transfer NACK result. A combined
 transmit/receive call does not expose whether that NACK came from the address or
 data phase, so normal transfers map it to `I2C_NACK_UNKNOWN_PHASE`; the explicit
-`i2c_master_probe()` path can map the same response to `I2C_NACK_ADDR`. Other
-unclassified `esp_err_t` values map to `I2C_ERROR`, not an invented bus or NACK
-category.
+`i2c_master_probe()` path maps that response or `ESP_ERR_NOT_FOUND` to
+`I2C_NACK_ADDR`. Other unclassified `esp_err_t` values map to `I2C_ERROR`.
 
 ## Removal, recovery, and retries
 

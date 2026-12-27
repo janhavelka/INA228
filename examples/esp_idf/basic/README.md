@@ -27,7 +27,9 @@ The native example owns these defaults:
 Change the application source and rebuild for different hardware. The driver
 itself remains framework-neutral and never owns or configures the I2C bus. On
 startup the example scans the bus and all INA228 addresses from `0x40` through
-`0x4F`; use `init 0x4x` if the strapped address differs from the default.
+`0x4F`. Startup and bare `init` try the selected address first. On failure they
+try another address only if exactly one healthy INA228 was found. Use an
+explicit command such as `init 0x41` to disable fallback.
 
 The example has a fixed-unit calibration contract. `cal` displays it, while
 `cal <shunt_ohm> <max_current_a>` returns `INVALID_CONFIG`; changing the shunt
@@ -73,7 +75,7 @@ temp
 diagsnap
 ```
 
-Review the [status-sensitive and raw-access notes](../../../docs/CLI.md#status-sensitive-and-raw-access)
+Review the [status-sensitive and raw-access notes](../../../docs/CLI.md)
 before using `diag`, `diagraw`, arbitrary register access, or `wreg16`.
 `wreg16` requires a lowercase trailing `confirm`, can alter reserved or
 status-sensitive bits, and can leave cached configuration out of sync.
@@ -82,13 +84,13 @@ status-sensitive bits, and can leave cached configuration out of sync.
 
 After flashing firmware built from the source tree being validated, run the same
 framed suite with the native profile using the canonical `--profile idf`
-invocation from the [HIL runner reference](../../../docs/CLI.md#hil-runner); it
+invocation from the [HIL runner reference](../../../docs/CLI.md); it
 is not duplicated here so the two cannot drift.
 
 The `idf` profile currently requires `Runtime: native ESP-IDF v6.0.1` in the
 `version` output, plus the expected library version, commit, and clean/dirty
 source status. The example CMake build refreshes and embeds the commit and
 worktree status in the firmware before every build. See the
-[HIL runner reference](../../../docs/CLI.md#hil-runner)
+[HIL runner reference](../../../docs/CLI.md)
 for dry runs, parser checks, suite composition, report metadata, soak options,
 and verdict definitions.

@@ -33,14 +33,16 @@ platform-specific:
   `i2c_master` driver directly. It does not use Arduino compatibility types.
 
 Use a 115200 baud serial terminal with LF line endings. Enter `help` or `?` to
-print the command list implemented by the flashed firmware.
+print the command list implemented by the flashed firmware. Keep the line to
+127 bytes before LF, including any HIL prefix.
 
 ## Argument parsing
 
 Arguments are parsed strictly and must consume the complete token:
 
-- Integer arguments accept decimal and `0x` hexadecimal forms, subject to the
-  command's documented range. Unsigned arguments reject a leading minus sign.
+- Integers use base detection. Use decimal without leading zeroes, or prefix
+  hexadecimal values with `0x`. A leading zero selects octal. Unsigned
+  arguments reject a leading minus sign.
 - Signed and unsigned overflow is rejected.
 - Floating-point arguments must be finite and in range; trailing characters,
   `nan`, and `inf` are rejected.
@@ -78,9 +80,9 @@ it is required.
 | `power` | Read calibrated power. |
 | `energy` | Read accumulated energy; valid only under continuous-accumulation conditions. |
 | `charge` | Read accumulated charge; valid only under continuous-accumulation conditions. |
-| `ready` | Check whether a conversion is ready. |
+| `ready` | Read the live conversion-ready flag once any trigger wait has elapsed. |
 | `trigger [mode]` | Trigger a single conversion; optional mode is `1`-`7`. |
-| `ready_step <1..255>` | Poll readiness with a bounded instruction budget. |
+| `ready_step <1..255>` | Poll a tracked trigger. With no pending trigger this reports ready without I2C, even in shutdown. It does not establish freshness. |
 | `sample_step <0..255>` | Start or advance an instantaneous sample by at most the specified I2C-transfer budget. |
 
 ### Configuration and cooperative jobs
@@ -96,15 +98,19 @@ it is required.
 | `tempcomp [0\|1]` | Show or enable/disable temperature compensation. |
 | `delay [0..255]` | Show or set conversion delay in 2 ms steps. |
 | `cfg` / `settings` | Print active settings. |
-| `addr [0x40..0x4F]` | Show or select the target address. Selecting an address does not itself initialize the device. |
-| `init [0x40..0x4F]` | Reinitialize at the selected or supplied INA228 address. |
-| `end` | End the driver session. |
+| `addr [0x40..0x4F]` | Show or select the address for the next `init`. This leaves an initialized device bound to its current address. |
+| `init [0x40..0x4F]` | Try the selected address (initially `0x40`). As at startup, failure triggers a search and a second attempt only if exactly one healthy device is found at another address. An explicit address disables fallback. |
+| `end` | End the driver session without changing hardware mode. For ADC shutdown, issue `mode 0` first. |
 | `reset` | Perform the example's bounded software-reset flow. |
 | `reset_start` / `reset_step <0..255>` | Start or advance the cooperative reset job. |
 | `verify_start` / `verify_step <0..255>` | Start or advance read-only verification of the cached configuration. |
 | `rstacc` | Reset energy and charge accumulators and establish a new accumulation epoch. |
 | `apply_start` / `apply_step <0..255>` | Start or advance verified cooperative reinitialization. |
 | `replay_start` / `replay_step <0..255>` | Alias for the verified reinitialization job. |
+
+`integer` and `sample_step` require a continuous or shutdown base mode. Their
+one-shot conversion invalidates accumulated totals. To resume accumulation,
+select a compatible continuous mode and run `rstacc`.
 
 A cooperative `*_start` command creates a job. Repeated `*_step <budget>` calls
 advance it by no more than the supplied instruction/I2C-transfer budget.
@@ -145,7 +151,7 @@ job. Finish the matching `*_step` sequence before using those commands.
 | Command | Purpose |
 | --- | --- |
 | `drv` | Print driver state and health counters. |
-| `probe` | Probe the selected device. Identity reads are raw; for the initialized bound address, the destructive `DIAG_ALRT` read goes through the driver so CNVRF and alert evidence are preserved. Probing is rejected during an active cooperative operation. |
+| `probe` | Probe the initialized address, or the selected address before initialization. The CLI adds a destructive `DIAG_ALRT` read to the raw identity checks. On an initialized device this goes through the driver to preserve evidence. |
 | `recover` | Invalidate cached hardware state and run bounded reinitialization. Rejected during an active cooperative operation. |
 | `verbose [0\|1]` | Show or set verbose example output. |
 | `stress [1..100000]` | Run `N` measurement cycles; default is 10. |
@@ -154,10 +160,12 @@ job. Finish the matching `*_step` sequence before using those commands.
 | `xfer_reset` | Reset example-transport read/write counters. |
 | `xfer_stats` | Print example-transport counters. |
 | `xfer_assert <r> <w> <t>` | Assert exact read, write, and total transport counts. |
-| `selftest` | Run the diagnostic self-test. It reads `DIAG_ALRT` and is rejected during an active cooperative operation. |
+| `selftest` | Read diagnostics including `DIAG_ALRT`. The test reinitializes the driver and invalidates the accumulation epoch. |
 
 Stress counts must be positive and are capped at 100000 by the example. Stress
 commands are diagnostics, not qualification or lifetime tests.
+
+<a id="fixed-demo-calibration-contract"></a>
 
 ## Fixed demo calibration contract
 
@@ -182,6 +190,8 @@ The fixed-unit planner checks positive current capacity at the programmed
 `SHUNT_CAL` scale. With the demo's strict `allowUnsafePlan = false` setting,
 an `adcrange` change that would exceed the shunt or current-register range
 returns `INVALID_CONFIG` before any write.
+
+<a id="status-sensitive-and-raw-access"></a>
 
 ## Status-sensitive and raw access
 
@@ -221,9 +231,9 @@ wreg16 0x00 0x0000 confirm
 This confirmation prevents an accidental write; it does not make the value
 safe. A direct write can reset the chip, change modes or scaling, alter reserved
 bits, clear evidence, or leave the driver's cached configuration different from
-hardware. After a deliberate diagnostic write, use `recover` and complete the
-cooperative reinitialization before trusting normal measurements. Prefer the
-typed configuration commands whenever they cover the intended operation.
+hardware. The CLI invalidates the driver's hardware state after a successful
+write. Run `recover` and check for successful reinitialization before trusting
+measurements. Prefer typed configuration commands when available.
 
 ## Framed HIL protocol
 
@@ -243,22 +253,20 @@ HIL_END token=T123 seq=7 status=OK elapsed_ms=3
 ```
 
 The token and sequence in both boundaries echo the request. `elapsed_ms` is the
-firmware-side elapsed time for the inner command. An empty inner command or a
-nested `hilrun` is rejected with `status=INVALID_PARAM`. The runner also rejects
-missing, mismatched, truncated, or oversized frames instead of attributing
-unrelated serial output to a command.
+firmware-side elapsed time for the inner command. Nested frames are rejected
+with `INVALID_PARAM`. A malformed request such as a missing inner command can
+print usage without a frame. The runner stops reading on the matching end
+marker, timeout or byte limit. It checks `--max-frame-bytes` after each
+serial chunk, so the final chunk can cross that limit.
 
-Interactive status output uses the same rule in both firmware profiles: a
-successful operation prints one green `Status: OK` line. The yellow `Message:`
-line is emitted only for non-OK diagnostic context, so success is not repeated
-or shown with a warning color.
+Some commands print values directly. Commands using the status display print
+`Status: OK` on success and reserve `Message:` for diagnostic context.
 
 The `status` field is an uppercase `INA228::Err` name. Important classes are:
 
 | Status | Meaning in a frame |
 | --- | --- |
-| `OK` | Inner command completed successfully. |
-| `IN_PROGRESS` | A cooperative operation remains active; this is nonterminal, not a failure. |
+| `OK` | The command succeeded. A cooperative step can report `IN_PROGRESS` in the payload while the frame reports `OK`. Keep polling until the job finishes. |
 | `INVALID_PARAM` | Command grammar, numeric conversion, confirmation, or range validation failed. |
 | `INVALID_CONFIG`, `NOT_INITIALIZED`, `NOT_BOUND`, `BUSY` | A library precondition or active configuration prevented the operation. |
 | `MEASUREMENT_NOT_READY`, `RESULT_NOT_AVAILABLE`, `STALE_RESULT` | Measurement/job result is not currently consumable. |
@@ -300,7 +308,7 @@ For a provenance-bound Arduino run from a clean tree:
 ```powershell
 $Version = (Get-Content library.json -Raw | ConvertFrom-Json).version
 $Commit = git rev-parse --short=12 HEAD
-python tools\run_i2c_hil.py --port COMx --baud 115200 --profile arduino --expected-library-version $Version --expected-commit $Commit --expected-git-status clean --suite exhaustive --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --report hil-arduino.md --transcript hil-arduino.txt
+python tools\run_i2c_hil.py --port COMx --baud 115200 --profile arduino --expected-library-version $Version --expected-commit $Commit --expected-git-status clean --suite exhaustive --timeout-s 30 --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --report hil-arduino.md --transcript hil-arduino.txt
 ```
 
 For the native ESP-IDF firmware:
@@ -308,17 +316,18 @@ For the native ESP-IDF firmware:
 ```powershell
 $Version = (Get-Content library.json -Raw | ConvertFrom-Json).version
 $Commit = git rev-parse --short=12 HEAD
-python tools\run_i2c_hil.py --port COMx --baud 115200 --profile idf --expected-library-version $Version --expected-commit $Commit --expected-git-status clean --suite exhaustive --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --report hil-idf.md --transcript hil-idf.txt
+python tools\run_i2c_hil.py --port COMx --baud 115200 --profile idf --expected-library-version $Version --expected-commit $Commit --expected-git-status clean --suite exhaustive --timeout-s 30 --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --report hil-idf.md --transcript hil-idf.txt
 ```
 
 Replace `COMx` and add the report metadata options (`--operator`, `--board`,
 `--environment`, `--fixture`, `--safety`, and `--notes`) for retained evidence.
-The runner defaults the expected library version from `library.json`, the
+The 30-second per-command timeout allows the 1,000-iteration stress commands
+to finish on slower targets. The runner defaults the expected library version from `library.json`, the
 expected commit from the current 12-character `HEAD`, and expected status to
 `clean`; the explicit arguments above make the evidence contract visible.
 
 Add `--health-after-command --verbose` when diagnosing intermittent failures.
-After each successfully framed command, the runner issues a separate framed
+After each framed command except `drv`, the runner issues a separate framed
 `drv` command and requires its complete cache-only state, counters, timestamps,
 success rate, and last-error details. A missing or malformed snapshot fails the
 original command without replacing its original status. Health capture is

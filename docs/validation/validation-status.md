@@ -1,40 +1,30 @@
 # Validation status
 
-Last reviewed: 2026-09-12
+## Software verification
 
-This page records the strongest current evidence for the source tree and keeps
-software verification separate from physical validation. It is not a claim of
-production readiness or electrical safety.
+These are dated results for the indicated commits. Verify the exact commit
+being deployed before relying on its CI results.
 
-## Current software baseline
-
-Release-content commit `c96602fb64e083e7aa7870d8b5cb9cfff1e7db46` passed
-[CI run 34690901676](https://github.com/janhavelka/INA228/actions/runs/34690901676)
-on 2026-09-12. The exact commit passed all configured jobs:
-
-- 138 native tests;
-- Arduino ESP32-S2 and ESP32-S3 builds;
-- native ESP-IDF v6.0.1 ESP32-S2 and ESP32-S3 builds;
-- CLI, owner, core-timing, and ESP-IDF source contracts;
-- HIL parser/self-test and exhaustive dry-run checks;
-- version synchronization, warnings-as-errors Doxygen generation, and package
-  validation, including a standalone C++17 compile of the exported driver.
-
-The current local source tree based on that commit was also checked on
-2026-09-12:
-
-| Check | Result |
+| Source | Evidence |
 | --- | --- |
-| Native suite | PASS: 138/138 tests. |
-| Static and parser checks | PASS: four contract guards, eight CLI regression tests, 17 HIL parser groups, parser self-test, exhaustive dry run, version check, and `git diff --check`. |
-| Arduino ESP32-S3 | PASS with PIOArduino 55.03.311: 24,872 B RAM and 399,488 B flash. |
-| Arduino ESP32-S2 | PASS with PIOArduino 55.03.311: 51,844 B RAM and 409,693 B flash. |
-| API documentation | PASS: Doxygen completed with warnings treated as errors. |
-| Package | PASS: 37 entries, required files and exclusions verified, and exported `INA228.cpp` compiled standalone as C++17. |
-| Native ESP-IDF locally | NOT RUN: `idf.py` is unavailable in this shell. The exact release-content commit passed both native ESP-IDF targets in CI. |
-| Physical HIL | NOT RUN for this worktree. |
+| [`92f611c`](https://github.com/janhavelka/INA228/commit/92f611c3196698b55739a9b81c201767a2b274cf), 2026-12-27 | [All six jobs passed](https://github.com/janhavelka/INA228/actions/runs/52099436704), including 151 native tests. |
+| [v3.0.4](https://github.com/janhavelka/INA228/releases/tag/v3.0.4), `0b14044`, 2026-09-12 | [Release commit CI passed](https://github.com/janhavelka/INA228/actions/runs/34691050127). |
 
-Native fake-bus tests prove driver logic, transaction order, bounded transfer
+The December run built the Arduino and native ESP-IDF v6.0.1 examples for
+ESP32-S2 and ESP32-S3. It checked the CLI and driver contracts, HIL parser
+and exhaustive dry run, version metadata, Doxygen, package contents, README
+links and standalone C++17 compilation of the exported driver.
+
+### Calibration and accumulator regressions
+
+The [December 25 audit and December 27 review](https://github.com/janhavelka/INA228/blob/4199ffd02651c6c770bb348d6aa92da6587c2610/docs/functional-audit-2026-12-25.md)
+document the behavior before the fixes. Native tests at `92f611c` cover
+both ADC ranges, false acceptance and rejection from rounding, exact
+`SHUNT_CAL` boundaries and the per-channel validity of wrapped totals.
+A verified reset restores eligible totals. Reading raw counts, acknowledging
+events or verifying configuration cannot restore a known wrapped total.
+
+Native fake-bus tests exercise driver logic, transaction order, bounded transfer
 budgets, failure handling, output atomicity, calibration/diagnostic contracts,
 and wrap-safe timing. They do not prove electrical timing, signal integrity,
 silicon behavior, scheduler integration, or measurement accuracy on hardware.

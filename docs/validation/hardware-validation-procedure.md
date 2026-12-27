@@ -39,9 +39,11 @@ protection.
 Install `pyserial` in the runner environment before automated HIL capture. A
 release run starts from a clean checkout; the runner validates the firmware's
 library version, exact 12-character Git commit identity, source status, and exact
-profile framework tokens before accepting the `version` step.
+profile framework tokens before accepting the `version` step. In both presets,
+replace `addr-0x40` with the address reported by `settings` if it differs.
+Startup and bare `init` can select another address.
 
-For cache-only health/error evidence after each framed command, add
+For cache-only health evidence after each framed command except `drv`, add
 `--health-after-command --verbose` and run Python with `-u` (unbuffered stdout).
 Capture that output to a UTF-8 runner log while the test is active, as well as
 retaining the canonical final `--transcript` artifact. Each command and health
@@ -60,15 +62,15 @@ Arduino ESP32-S3:
 
 ```powershell
 $Port = "COMx"
-$Run = "docs\validation\hardware\YYYY-MM-DD\<short-commit>-arduino-esp32s3dev-addr-0x40"
 $LibraryVersion = (Get-Content library.json -Raw | ConvertFrom-Json).version
 $Commit = git rev-parse --short=12 HEAD
+$Run = "docs\validation\hardware\$(Get-Date -Format yyyy-MM-dd)\$Commit-arduino-esp32s3dev-addr-0x40"
 New-Item -ItemType Directory -Force $Run
 git rev-parse HEAD | Tee-Object "$Run\commit.txt"
 git status --porcelain --untracked-files=normal | Tee-Object "$Run\source-status.txt"
 .\scripts\pio.cmd run -e esp32s3dev 2>&1 | Tee-Object "$Run\build.txt"
 .\scripts\pio.cmd run -e esp32s3dev -t upload --upload-port $Port 2>&1 | Tee-Object "$Run\upload.txt"
-python tools\run_i2c_hil.py --port $Port --baud 115200 --profile arduino --expected-library-version $LibraryVersion --expected-commit $Commit --expected-git-status clean --suite exhaustive --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --operator "<name>" --board "<board/revision>" --environment "esp32s3dev" --fixture "<fixture/load>" --safety "<approved limits>" --report "$Run\hil-exhaustive.md" --transcript "$Run\hil-exhaustive-transcript.txt" 2>&1 | Tee-Object "$Run\hil-exhaustive-runner.txt"
+python tools\run_i2c_hil.py --port $Port --baud 115200 --profile arduino --expected-library-version $LibraryVersion --expected-commit $Commit --expected-git-status clean --suite exhaustive --timeout-s 30 --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --operator "<name>" --board "<board/revision>" --environment "esp32s3dev" --fixture "<fixture/load>" --safety "<approved limits>" --report "$Run\hil-exhaustive.md" --transcript "$Run\hil-exhaustive-transcript.txt" 2>&1 | Tee-Object "$Run\hil-exhaustive-runner.txt"
 Start-Transcript -Path "$Run\monitor-transcript.txt"
 .\scripts\pio.cmd device monitor -e esp32s3dev -p $Port
 Stop-Transcript
@@ -80,15 +82,15 @@ Pure ESP-IDF ESP32-S3:
 
 ```powershell
 $Port = "COMx"
-$Run = "docs\validation\hardware\YYYY-MM-DD\<short-commit>-idf-esp32s3-addr-0x40"
 $LibraryVersion = (Get-Content library.json -Raw | ConvertFrom-Json).version
 $Commit = git rev-parse --short=12 HEAD
+$Run = "docs\validation\hardware\$(Get-Date -Format yyyy-MM-dd)\$Commit-idf-esp32s3-addr-0x40"
 New-Item -ItemType Directory -Force $Run
 git rev-parse HEAD | Tee-Object "$Run\commit.txt"
 git status --porcelain --untracked-files=normal | Tee-Object "$Run\source-status.txt"
 idf.py -C examples/esp_idf/basic set-target esp32s3 build 2>&1 | Tee-Object "$Run\build.txt"
 idf.py -C examples/esp_idf/basic -p $Port flash 2>&1 | Tee-Object "$Run\flash.txt"
-python tools\run_i2c_hil.py --port $Port --baud 115200 --profile idf --expected-library-version $LibraryVersion --expected-commit $Commit --expected-git-status clean --suite exhaustive --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --operator "<name>" --board "<board/revision>" --environment "esp-idf-v6.0.1-esp32s3" --fixture "<fixture/load>" --safety "<approved limits>" --report "$Run\hil-exhaustive.md" --transcript "$Run\hil-exhaustive-transcript.txt" 2>&1 | Tee-Object "$Run\hil-exhaustive-runner.txt"
+python tools\run_i2c_hil.py --port $Port --baud 115200 --profile idf --expected-library-version $LibraryVersion --expected-commit $Commit --expected-git-status clean --suite exhaustive --timeout-s 30 --require-framed --fail-on-unknown --include-not-run --benchmark-count 100 --operator "<name>" --board "<board/revision>" --environment "esp-idf-v6.0.1-esp32s3" --fixture "<fixture/load>" --safety "<approved limits>" --report "$Run\hil-exhaustive.md" --transcript "$Run\hil-exhaustive-transcript.txt" 2>&1 | Tee-Object "$Run\hil-exhaustive-runner.txt"
 Start-Transcript -Path "$Run\flash-monitor-transcript.txt"
 idf.py -C examples/esp_idf/basic -p $Port monitor
 Stop-Transcript
@@ -108,7 +110,7 @@ Run each item for Arduino and ESP-IDF targets where hardware is available:
 | ADCRANGE | `adcrange 0`, `adcrange 1`, repeated calibration/readback | The 15 mOhm/10 A demonstration profile must reject range 1 as unsafe. Physical range-1 coverage requires a separate electrically compatible calibration/load profile; scaling then remains coherent and no dirty state remains after success. |
 | Triggered freshness | `trigger`, repeated `ready`, `read` | Not-ready before CNVRF and fresh data after completion. |
 | Cooperative transfer budgets | `sample_step`, `apply_step`, `reset_step`, `xfer_reset`, `xfer_assert`, `xfer_stats`, or the `transfer` diagnostic subset of the exhaustive runner | A zero budget is accepted and bus-silent; positive budgets never exceed the requested callback count; wait gates consume zero callbacks; terminal result is delivered once. |
-| Continuous accumulation | `mode 15`, `rstacc`, `ready`, `energy`, `charge`, `read` | Accumulation valid only after continuous CNVRF and no overflow is hidden. |
+| Continuous accumulation | `mode 15`, `rstacc`, `ready`, `energy`, `charge`, `read` | A verified `rstacc` immediately establishes a readable zero epoch. `CNVRF` indicates conversion readiness. An observed wrap invalidates only the affected total until another verified reset. |
 | Alerts | threshold commands, `limits`, `diag`, `diagraw`, ALERT pin capture | Alert polarity/latch and threshold flags match controlled crossings. |
 | Reset/recovery | `rstacc`, `reset_start`/`reset_step`, `probe`, `recover`, fault injection if safe | Reset startup wait is bus-silent; invalidation/reinitialization is bounded; partial/indeterminate effects require reconciliation. |
 | Stress/soak | `stress`, `stress_mix`, repeated reads over time | No unbounded waits; all faults and recoveries are logged. |
@@ -121,7 +123,7 @@ documented. Do not count them as passes.
 The examples below use the 15 mOhm / 10 A demonstration profile unless the
 operator changes it. Confirm it is safe for the connected hardware first. Send
 every command through framed `hilrun` mode when collecting release evidence; see
-the <a href="../CLI.md">CLI and HIL reference</a> for framing, suites, verdicts,
+the [CLI and HIL reference](../CLI.md) for framing, suites, verdicts,
 and the canonical runner invocation.
 
 ### Identity and configuration
@@ -163,7 +165,8 @@ sample_step 2
 xfer_assert 1 1 2
 ```
 
-Wait longer than the configured conversion time, then finish the active sample:
+Wait for the full sample interval from `getJobLimits()`, including wake-up,
+conversion delay and timing margin, then finish the active sample.
 
 ```text
 xfer_reset
@@ -171,21 +174,15 @@ sample_step 8
 xfer_assert 7 1 8
 ```
 
-The terminal output must be exactly one `Cooperative Sample Result` carrying
-operation ID, request token, configuration generation, fixed-unit values, raw
-values, channel validity, and diagnostic evidence. No intermediate command may
-expose a partial sample as successful.
+Expect one `Cooperative Sample Result` with fixed-unit and raw readings and
+the captured diagnostic word. Record the operation ID at sample start. The
+`integer` command runs a separate job and prints its operation ID, request
+token and configuration generation. Inspect `validChannels` through the C++
+API. No intermediate command may expose a partial sample as successful.
 
-Repeat with a fresh job and a large budget:
-
-```text
-sample_step 255
-sample_step 255
-```
-
-The first command may stop at the zero-I2C conversion wait even with remaining
-budget; the second completes once the wait has elapsed. Total callbacks for the
-job must not exceed 11.
+Start a fresh job with `sample_step 255`. Even with unused budget the driver
+stops at the conversion wait. Wait for the full sample interval again, then
+send `sample_step 255` to finish. Total callbacks must not exceed 11.
 
 ### Cooperative reinitialization budget (max 14 callbacks)
 
@@ -221,8 +218,8 @@ reset_step 1
 xfer_assert 0 1 1
 ```
 
-The first callback writes reset. Before the datasheet startup delay expires,
-repeat a zero-budget step and verify it remains bus-silent:
+The first callback writes reset. Repeat a zero-budget step to check that it
+remains bus-silent regardless of elapsed time.
 
 ```text
 xfer_reset
@@ -230,7 +227,10 @@ reset_step 0
 xfer_assert 0 0 0
 ```
 
-After the wait, finish with:
+A serial exchange cannot reliably exercise the 1 ms wait. Native tests in
+`test/test_basic.cpp` check the wait origin, wraparound and polling before
+the deadline. To verify physical timing, capture the reset write and first
+subsequent read with a logic analyzer. After the wait, finish the job.
 
 ```text
 reset_step 15
@@ -297,6 +297,6 @@ stress_mix 1000
 stress 1000
 ```
 
-Then run the framed 8-hour soak from a clean commit. Serial framing loss is
-`UNKNOWN`, never `PASS`. Record device removal/reappearance and owner recovery
+Then run the framed 8-hour soak from a clean commit. With `--require-framed`,
+framing loss is a failure. Without that option a missing frame can be `UNKNOWN`. Record device removal/reappearance and owner recovery
 separately from steady-state measurement reliability.

@@ -1,8 +1,8 @@
 # INA228 Device Reference
 
-This is a compact implementation reference for the driver. The vendor PDF in
-`vendor/INA228_datasheet.pdf` remains the source of truth. Scope is INA228
-Rev. A, DGS 10-pin VSSOP. The checked-in source material does not document
+This is a compact implementation reference for the driver. The source is the TI INA228 datasheet SLYS021A, Rev. A, May 2022
+(`vendor/INA228_datasheet.pdf` in the repository). The pinout below covers
+the DGS 10-pin VSSOP. The checked-in source material does not document
 alternate INA228 package pinouts or fixed device IDs for other INA22x family
 members.
 
@@ -188,8 +188,9 @@ addresses.
 - `DIAG_ALRT` configuration bits control latch mode, conversion-ready routing,
   averaged-value alerting, and polarity.
 - In the datasheet register table, live alert/status bits 7:0 are marked R/W,
-  while overflow/math bits 11:9 are read-only. The driver writes only its cached
-  configuration mask and never read-modify-writes live evidence.
+  while overflow/math bits 11:9 are read-only. Typed setters and cooperative
+  jobs write only the configuration mask. Raw `writeRegister16()` sends the
+  supplied value directly.
 - `DIAG_ALRT.CNVRF` clears when `DIAG_ALRT` is read or when a new triggered
   conversion starts.
 - Latched alert flags clear when `DIAG_ALRT` is read.

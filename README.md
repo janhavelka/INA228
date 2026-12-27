@@ -1,27 +1,16 @@
 # INA228
 
 Framework-neutral C++17 driver for the Texas Instruments INA228 power monitor.
-Version 3 introduces one bounded cooperative operation model for applications
-whose I2C bus is owned by an external scheduler or task.
+Read shunt and bus voltage, die temperature, current, power, energy and charge.
+The application owns the I2C bus and clock. It supplies bounded transport
+callbacks and controls serialization, deadlines, retries and recovery.
 
-The current release is
-[v3.0.4](https://github.com/janhavelka/INA228/releases/tag/v3.0.4). This README
-describes that release; ongoing development is recorded under
-[Unreleased](CHANGELOG.md#unreleased).
-
-### Updating from v3.0.3
-
-Version 3.0.4 is source-compatible with v3.0.3 and corrects timed waits, sample
-validity, dirty-state reporting, transport health, and the example/HIL adapters.
-One behavior is worth calling out: after a triggered conversion, cached MODE
-continues to reflect `ADC_CONFIG`; select shutdown or a continuous mode before
-starting an instantaneous sample. Continue to inspect terminal job status/effect
-and hardware synchronization state. See the [v3.0.4 changes](CHANGELOG.md#304---2026-09-12).
-
-The library does not create, configure, lock, retry, or recover an I2C bus. The
-application injects bounded transport callbacks and retains authority over pins,
-bus handles, serialization, transfer timeouts, operation deadlines, retries,
-health policy, and recovery.
+**Release and development versions.** The installation examples pin
+[v3.0.4](https://github.com/janhavelka/INA228/releases/tag/v3.0.4).
+This guide describes the checked-out source. The stricter fixed-unit
+calibration checks and per-channel validity after an observed accumulator
+wrap are [unreleased](CHANGELOG.md). On v3.0.4, track observed
+wraps in the application until a verified reset.
 
 > Safety: INA228 measurements and ALERT output are monitoring signals, not
 > certified safety functions. This library and its examples do not make an
@@ -78,9 +67,9 @@ The external owner first calls `bind()`, which validates and stores the desired
 configuration without touching I2C. It then starts one operation and advances it
 with `pollJob(nowMs, maxTransfers)`.
 
-The following is an integration fragment: `appI2cWrite`, `appI2cWriteRead`,
-`busContext`, `requestToken`, and `monotonicNowMs` are application-owned values,
-not library globals.
+In this fragment the application provides the callbacks, `busContext` and
+`requestToken`. Keep the monitor, context and operation ID alive across
+owner activations. Run the setup once.
 
 ```cpp
 INA228::INA228 monitor;
@@ -102,22 +91,19 @@ uint32_t operationId = 0;
 if (status.ok()) {
   status = monitor.startInitialize(requestToken, operationId);  // zero I2C
 }
+```
 
-// Repeat this block on successive owner activations until the job terminates
-// or the application-owned deadline expires. One call cannot finish init.
-// A budget of one permits at most one transport callback per activation.
-if (status.ok() || status.inProgress()) {
-  status = monitor.pollJob(monotonicNowMs, 1);
-}
+If setup succeeded, run the following block once per activation until a
+terminal result arrives. Supply the current `nowMs` and check the operation's
+deadline on each activation. A budget of one permits at most one callback.
 
-INA228::JobSnapshot snapshot;
-monitor.getJobState(snapshot);  // cache-only
-if (snapshot.state != INA228::JobState::ACTIVE && snapshot.resultAvailable) {
-  INA228::JobResult result;
-  INA228::Status take = monitor.takeJobResult(operationId, result); // zero I2C
-  if (take.ok()) {
-    // take success means delivery succeeded. Inspect result.job.status/state/effect.
-  }
+```cpp
+status = deadlineExpired ? monitor.timeoutJob() : monitor.pollJob(nowMs, 1);
+if (!status.inProgress()) {
+  INA228::JobResult result{};
+  const auto delivery = monitor.takeJobResult(operationId, result);
+  status = delivery.ok() ? result.job.status : delivery;
+  // Stop polling. On delivery, also inspect result.job.state and effect.
 }
 ```
 
@@ -125,21 +111,21 @@ Only one cooperative job or unconsumed terminal result exists per instance.
 Every successful start returns a nonzero `operationId` and retains the caller's
 `requestToken`. `takeJobResult()` checks the operation ID and delivers the
 terminal result exactly once. A mismatched ID returns `STALE_RESULT`; a second
-take returns `RESULT_NOT_AVAILABLE`. Hardware APIs return `BUSY` throughout the
-active job and unconsumed-terminal-result window; cache-only inspection,
-result take, `end()`, and explicit invalidation remain available.
+take returns `RESULT_NOT_AVAILABLE`. The driver reserves hardware access until
+the result is consumed. Cache-only inspection, result take, `end()` and
+explicit invalidation remain available.
 
 ### Job kinds and declared bounds
 
-`getJobLimits()` reports the exact bound for the bound profile. All driver retry
-counts are zero.
+After `bind()`, `getJobLimits()` reports the maximum callbacks and device wait
+for each operation. The driver performs zero retries.
 
 | Job | Class | Maximum transfers | Additional wait |
 |---|---|---:|---:|
 | `INITIALIZE` | multi-step runtime | 14 | 0 |
 | `REINITIALIZE` | multi-step runtime | 14 | 0 |
 | `VERIFY_CONFIGURATION` | multi-step runtime | 8 | 0 |
-| `INSTANTANEOUS_SAMPLE` | steady-state sample | 11 | derived conversion time plus wake/delay |
+| `INSTANTANEOUS_SAMPLE` | steady-state sample | 11 | conversion, wake-up, delay and timing margin |
 | `RESET` | maintenance | 16 | reset startup |
 | `ACCUMULATOR_RESET` | multi-step runtime | 2 | 0 |
 
@@ -165,7 +151,7 @@ trigger is pending; a verified accumulator reset establishes its new epoch
 directly and does not require background diagnostic polling.
 
 The caller owns the operation deadline. `timeoutJob()` and `cancelJob()` are
-idempotent and bus-silent. Their terminal `JobEffect` distinguishes:
+idempotent and bus-silent. Inspect `JobEffect` on every terminal result.
 
 - `NONE`: no unresolved hardware mutation or evidence loss; any successful
   destructive status read was captured in the diagnostic cache;
@@ -174,11 +160,11 @@ idempotent and bus-silent. Their terminal `JobEffect` distinguishes:
 - `INDETERMINATE`: a failed side-effecting callback may still have changed
   hardware or consumed destructive diagnostic evidence.
 
-After a partial or indeterminate configuration effect, hardware state is
-`RESYNC_REQUIRED`. Call `invalidateHardwareState()` after removal, bus recovery,
-suspected device reset, or any external raw mutation, then run reinitialization
-or verification as appropriate. Cache state is not described as synchronized
-until readback succeeds.
+After removal, bus recovery, a suspected reset or an external configuration
+write, call `invalidateHardwareState(cause)`. Consume any outstanding result,
+then run `startReinitialize()` or `recover()` to restore synchronization.
+`startVerifyConfiguration()` checks an already synchronized device. A
+register mismatch or a failed configuration write requires reinitialization.
 
 ### Atomic instantaneous sample
 
@@ -191,11 +177,12 @@ continuous because that job owns its one-shot transition.
 The job verifies critical configuration, triggers all channels, waits without
 I2C, captures `DIAG_ALRT`, reads the five instantaneous channels while the
 device is shut down, restores the configured mode, and verifies the restore.
-Only the completed `InstantaneousSample` is published. It carries operation ID,
-request token, configuration generation, channel-validity bits, raw values,
-fixed-unit values, capture time, and diagnostic evidence. If a sample fails
-after `DIAG_ALRT` was captured, the correlated terminal result still retains
-that diagnostic evidence; no partial measurement is marked successful.
+Publish measurements only after successful delivery, a successful job and
+the required `validChannels` bits. A failed job can set
+`hasInstantaneousSample` to return captured diagnostics with invalid channels.
+After a triggered conversion the cached mode still reflects `ADC_CONFIG.MODE`.
+Select shutdown or continuous mode before starting another cooperative sample
+if the configured mode is triggered.
 
 ## Calibration contract
 
@@ -265,14 +252,16 @@ evidence survives recovery and may be older than current hardware status.
 `HealthPolicy::PASSIVE` is the default. Transfer counters and last
 success/error information remain diagnostic, but the library does not suppress
 an owner-requested transaction or take recovery authority. The legacy
-`LATCH_OFFLINE` policy is available only for compatibility. It blocks runtime
-jobs as well as scalar I2C calls; verified initialize/reinitialize/reset jobs
-(including `recover()`) can pass the latch.
+`LATCH_OFFLINE` policy blocks runtime jobs and normal scalar I2C calls once
+latched. Initialize, reinitialize and software reset can pass the latch.
+The library's `probe()` checks the two ID registers without health tracking.
 
 Under `PASSIVE`, failed transfers report `DEGRADED` even after the configured
 offline threshold. Only `LATCH_OFFLINE` escalates to `OFFLINE`. Successful I/O
 or verified recovery returns `READY` and clears the current failure streak;
-recovery preserves lifetime counters and recorded error history.
+recovery preserves counters and recorded error history. A successful
+`bind()` starts a new session and resets those counters. Initial bring-up
+and reinitialization after explicit invalidation do not count as tracked I2C.
 
 Instances are neither thread-safe nor ISR-safe. The application must serialize
 all calls and must not re-enter an instance from its transport or time callback.
@@ -297,11 +286,13 @@ The public surface remains complete, but integration code should distinguish:
   invalidation.
 - Pure helpers: calibration planning, identity parsing, register encoding,
   conversion, and timing calculations.
-- Synchronous convenience and typed feature access: legacy `begin`, typed
-  scalar reads, alert thresholds, mode/timing setters, reset, accumulator,
-  energy, and charge APIs. These share validation/state semantics but can use
-  multiple bounded callbacks in one call; use them only where that latency fits
-  the owner's policy.
+- Synchronous calls such as `begin()`, `recover()`, `resetAccumulators()` and
+  typed reads can use multiple bounded callbacks in one call.
+- Use `startReset()`, `pollJob()` and `takeJobResult()` for a software reset.
+  The deprecated `softReset()` returns `INVALID_CONFIG` without I2C. Reset
+  and scale changes can invalidate alert thresholds. Check
+  `SettingsSnapshot::thresholdsDirty` and reapply the required limits.
+  The advisory remains set until a fresh bind or teardown.
 - Diagnostic/advanced operations: raw register access and destructive status or
   accumulator reads. Raw writes can desynchronize cache and hardware; explicitly
   invalidate/reconcile afterward.
@@ -319,19 +310,16 @@ bus-silent, or lifecycle cleanup may be used there.
   `driver/i2c_master.h`, `esp_timer`, FreeRTOS delays, fixed C buffers, and an
   injected native transport. It does not use Arduino compatibility types.
 
-Both examples use a 15 mOhm/10 A demonstration profile. Replace it with the
+Both examples use a 15 mΩ/10 A demonstration profile. Replace it with the
 actual Kelvin-sensed shunt and validated maximum current for your hardware.
 The Arduino example defaults to GPIO8 SDA, GPIO9 SCL, and address `0x40`, then
 attempts INA228 discovery during startup. Override the pins, bus settings,
 address, and calibration for the actual board before connecting a load.
 
-The Arduino and native ESP-IDF CLIs expose the same command/alias contract.
-Inputs are parsed strictly, diagnostic reads are identified as destructive,
-and raw writes require an explicit trailing `confirm`. Successful status output
-contains one green `Status: OK` line; a separate `Message:` line is reserved for
-non-OK diagnostic context. See the
-<a href="docs/CLI.md">CLI and HIL reference</a> and the example-specific
-READMEs before using service commands or collecting validation evidence.
+Both CLIs share command names, aliases and framed HIL commands. Raw writes
+require an explicit trailing `confirm`. Review the [CLI and HIL reference](docs/CLI.md)
+and the [Arduino](examples/01_basic_bringup_cli/README.md) or
+[ESP-IDF](examples/esp_idf/basic/README.md) example before using service commands.
 
 On Windows, build, upload, and monitor this repository's Arduino example
 through the checked-in wrapper:
@@ -350,7 +338,7 @@ See [ESP-IDF integration](docs/integration/esp-idf.md), the
 
 ## Build and validation
 
-Arduino builds require PlatformIO Core `6.1.19` and are pinned to PIOArduino
+Repository and CI builds use PlatformIO Core `6.1.19` and pin PIOArduino
 `55.03.311`, which supplies
 Arduino-ESP32 `3.3.11` and ESP-IDF `5.5.5`. The Arduino diagnostic CLI `version`
 command prints the running framework versions and detected flash/PSRAM so HIL
@@ -372,10 +360,9 @@ python scripts/generate_version.py check
 doxygen Doxyfile
 ```
 
-The native ESP-IDF example is built by CI for ESP32-S2 and ESP32-S3. Physical
-hardware validation is separate from native tests and build validation; see the
-validation documents for dated evidence and remaining gates. Framework and
-toolchain changes are recorded in the changelog and validation status.
+CI also builds the native example with ESP-IDF v6.0.1 for ESP32-S2 and
+ESP32-S3. See [validation status](docs/validation/validation-status.md) for
+dated CI results, historical hardware runs and remaining physical checks.
 
 ## Versioning
 
@@ -397,9 +384,6 @@ otherwise. PlatformIO also runs it as `pre:` and `post:` extra scripts; the
 `post:` run adds the build time and commit to project sources only, so repeat
 builds reuse the compiled framework.
 
-Version 3 is a breaking release because configuration and cooperative-owner
-operation contracts were added and the default health policy changed to passive.
-
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/janhavelka/INA228/blob/main/LICENSE).

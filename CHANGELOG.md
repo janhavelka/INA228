@@ -13,11 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verified accumulator reset, even after a raw read clears the hardware bit
   or the application acknowledges the event. Sample overflow flags still
   reflect the current diagnostic read.
-- Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
-- Stop recompiling the framework on every PlatformIO build: `generate_version.py`
-  also runs as a `post:` script and adds the build time and commit to project
-  sources only.
+- PlatformIO adds build time and commit metadata only to project sources,
+  allowing incremental builds to reuse the compiled framework.
+- Updated the project homepage, author and contact details.
+- Excluded local ESP-IDF build output and contributor instructions from the
+  PlatformIO package.
 
 ### Fixed
 
@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previously accepted some undersized plans and rejected some valid ones.
   Exact register values now stay unchanged when rounding upward, and exact
   half-nA reporting ties round up.
+- Corrected the integration and validation guides for job results, recovery,
+  accumulator readiness and the distinction between tagged and unreleased behavior.
 
 ## [3.0.4] - 2026-09-12
 
@@ -90,9 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accumulator epochs; proven register/presence failures still require resync.
 - Runtime cooperative jobs obey `LATCH_OFFLINE`, and adapter-returned
   `INVALID_PARAM`/`INVALID_CONFIG` errors count toward transport health.
-- Legacy calibration rejects CURRENT-register range shortfalls during bind,
-  calibration changes, and ADC-range changes, using the integer plan's
-  milliamp limit. Near-full-scale legacy inputs can now require adjustment.
+- Legacy calibration checks the maximum current in amperes at the converted
+  scale on bind, calibration changes and ADC-range changes. It allows two
+  LSBs for the signed-code boundary and float rounding.
 - Unknown job kinds return `INVALID_PARAM` without changing the limits output.
   The legacy sample-step API only consumes jobs it started itself.
 - Both CLIs display fixed-unit calibration correctly, reject configuration
@@ -126,8 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardware state.
 - Example limit queries consistently warn when engineering-unit thresholds need
   reapplication, and verbose stress mode reports failures on both platforms.
-  Arduino counts short-read probes and partial-buffer discard transactions as
-  real bus traffic. ESP-IDF retains failed temporary-device removals for bounded
+  Arduino counts partial-buffer discard transactions as bus traffic.
+  ESP-IDF retains failed temporary-device removals for bounded
   cleanup retry instead of leaking handles when a transfer also fails.
 - Tooling wires `--require-framed` through `run_step`, ignores historical
   counters in any driver-health block while retaining live consecutive failures,
@@ -154,7 +156,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.0.3] - 2026-08-04
 
-Includes earlier development work that had no separate published release.
+Includes work tagged `v3.0.2`, which had no separate published release.
 
 ### Added
 
@@ -168,11 +170,8 @@ Includes earlier development work that had no separate published release.
 - Added standalone HIL parser regressions and strengthened CLI/ESP-IDF static
   contracts to cover every published alias, strict parsing, raw-write
   confirmation, exact cross-framework help parity, and embedded provenance.
-  The final local software evidence is recorded in
-  `docs/validation/validation-status.md`. A clean-commit targeted ESP32-S3 HIL
-  run and a dirty-worktree smoke confirmation of the CLI-output fix are
-  also recorded there as local, partial evidence; release-grade hardware
-  validation is not claimed.
+  The [hardware summary](docs/validation/hardware-evidence.md) records the
+  targeted ESP32-S3 run and the dirty-worktree CLI smoke check.
 
 ### Changed
 
@@ -256,8 +255,7 @@ Includes earlier development work that had no separate published release.
 - Native fake-bus regressions cover exact post-write boundaries for sample,
   reset, configured-trigger initialization/reinitialization, hookless anchoring,
   `uint32_t` wraparound, failed/ambiguous writes, and cancellation/timeout
-  lifetime. Software gate results are recorded in the validation status; no new
-  hardware validation is claimed.
+  lifetime. No new hardware validation was claimed.
 
 ## [3.0.1] - 2026-07-31
 
