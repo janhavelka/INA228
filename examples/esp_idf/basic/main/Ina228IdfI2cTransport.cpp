@@ -104,9 +104,7 @@ Ina228IdfTransferStats ina228IdfTransferStats() {
   return gTransferStats;
 }
 
-bool ina228IdfInitI2c(int sda, int scl, uint32_t freqHz, uint16_t timeoutMs,
-                      uint8_t address) {
-  (void)timeoutMs;
+bool ina228IdfInitI2c(int sda, int scl, uint32_t freqHz, uint8_t address) {
   if (!ina228IdfDeinitI2c().ok()) {
     return false;
   }

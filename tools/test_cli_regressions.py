@@ -24,15 +24,12 @@ PREAMBLE = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <string>
 #include "INA228/INA228.h"
 using namespace INA228;
 struct String {
-  std::string value;
+  const char* value;
   String(const char* text): value(text) {}
-  size_t length() const { return value.length(); }
-  char charAt(size_t i) const { return value[i]; }
-  const char* c_str() const { return value.c_str(); }
+  const char* c_str() const { return value; }
 };
 struct Console {
   template<class... T> void printf(const char* fmt, T... args) { std::printf(fmt, args...); }
@@ -65,6 +62,12 @@ def host_program(source: str, platform: str) -> str:
     signature = "const String&" if platform == "arduino" else "const char*"
     parts.append(f"bool parseU32({signature} token, uint32_t& out) {{"
                  + function_block(source, "parseU32") + "}")
+    parts.extend(line for line in source.splitlines()
+                 if line.startswith("static constexpr uint8_t INA228_ADDR_"))
+    parts.append("bool isValidIna228Address(uint8_t address) {"
+                 + function_block(source, "isValidIna228Address") + "}")
+    parts.append(f"bool parseAddressArg({signature} text, uint8_t& outAddress) {{"
+                 + function_block(source, "parseAddressArg") + "}")
     for query in QUERIES:
         parts.append(f"void query_{query}() {{" + command_dispatch_block(source, query) + "}")
 
@@ -114,6 +117,14 @@ def host_program(source: str, platform: str) -> str:
       uint32_t value=0;
       const bool accepted=parseU32(" 0xFF", value);
       std::printf("PARSE_VALID %d %u\n", accepted, value);
+      // Negative magnitudes that wrap to 0x40 with 32- or 64-bit strtoul.
+      const char* addresses[] = {"0x40", "79", "0x3f", "0x50", "0x140", "64x",
+                                 " -4294967232", "-18446744073709551552"};
+      for (const char* text : addresses) {
+        uint8_t address = 0;
+        const bool ok = parseAddressArg(text, address);
+        std::printf("ADDRESS %d %d\n", ok, address);
+      }
     }
     ''')
     return "\n".join(parts)
@@ -155,6 +166,12 @@ class CliRegressions(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertEqual(output.count("PARSE_INVALID 0 123"), 6)
                 self.assertIn("PARSE_VALID 1 255", output)
+
+    def test_addresses_are_checked_before_narrowing(self) -> None:
+        for platform, output in self.output.items():
+            with self.subTest(platform=platform):
+                results = [line for line in output.splitlines() if line.startswith("ADDRESS ")]
+                self.assertEqual(results, ["ADDRESS 1 64", "ADDRESS 1 79"] + ["ADDRESS 0 0"] * 6)
 
     def test_stress_loops_allow_lower_priority_tasks_to_run(self) -> None:
         for platform, source in self.source.items():

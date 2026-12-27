@@ -494,21 +494,6 @@ void scanIna228Addresses() {
   std::printf("  Healthy INA228 devices: %u\n", healthyCount);
 }
 
-uint8_t detectHealthyIna228Addresses(ProbeSnapshot* matches, uint8_t maxMatches) {
-  uint8_t count = 0;
-  for (uint8_t address = INA228_ADDR_MIN; address <= INA228_ADDR_MAX; ++address) {
-    ProbeSnapshot snapshot;
-    INA228::Status st = probeAddressRaw(address, snapshot);
-    if (st.ok()) {
-      if (count < maxMatches) {
-        matches[count] = snapshot;
-      }
-      ++count;
-    }
-  }
-  return count;
-}
-
 uint32_t allocateRequestToken() {
   const uint32_t token = nextRequestToken;
   ++nextRequestToken;
@@ -635,7 +620,7 @@ INA228::Status runOwnerJob(INA228::JobKind kind, INA228::JobResult& result) {
   }
 }
 
-INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
+INA228::Status initializeAtAddress(uint8_t address) {
   selectedAddress = address;
   device.end();
   activeOperationId = 0U;
@@ -647,34 +632,32 @@ INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
   if (st.ok()) {
     st = runOwnerJob(INA228::JobKind::INITIALIZE, result);
   }
-  if (st.ok()) {
-    selectedAddress = address;
+  return st;
+}
+
+INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
+  const INA228::Status st = initializeAtAddress(address);
+  if (st.ok() || !allowAutoDetectFallback) {
     return st;
   }
-  if (!allowAutoDetectFallback) {
-    return st;
+
+  uint8_t matches[INA228_ADDR_MAX - INA228_ADDR_MIN + 1U] = {};
+  uint8_t count = 0;
+  for (uint8_t candidate = INA228_ADDR_MIN; candidate <= INA228_ADDR_MAX; ++candidate) {
+    ProbeSnapshot snapshot{};
+    if (probeAddressRaw(candidate, snapshot).ok()) {
+      matches[count++] = candidate;
+    }
   }
-  ProbeSnapshot matches[16] = {};
-  const uint8_t count = detectHealthyIna228Addresses(matches, 16U);
-  if (count == 1U && matches[0].address != address) {
+  if (count == 1U && matches[0] != address) {
     std::printf("Configured address 0x%02X failed; detected INA228 at 0x%02X\n",
-                address, matches[0].address);
-    selectedAddress = matches[0].address;
-    device.end();
-    activeOperationId = 0U;
-    st = ina228IdfSelectDeviceAddress(matches[0].address);
-    if (st.ok()) {
-      st = device.bind(makeExampleConfig(matches[0].address));
-    }
-    if (st.ok()) {
-      st = runOwnerJob(INA228::JobKind::INITIALIZE, result);
-    }
-    if (st.ok()) {
-      selectedAddress = matches[0].address;
-    }
-  } else if (count > 1U) {
+                address, matches[0]);
+    return initializeAtAddress(matches[0]);
+  }
+
+  if (count > 1U) {
     std::printf("Multiple INA228 devices detected; choose one with init <addr>\n");
-  } else {
+  } else if (count == 0U) {
     std::printf("No healthy INA228 detected on addresses 0x40-0x4F\n");
   }
   return st;
@@ -1174,7 +1157,7 @@ void printHelp() {
 
   std::printf("\n%s[Configuration]%s\n", COLOR_GREEN, COLOR_RESET);
   printHelpItem("mode [0..15]", "Set or show operating mode");
-  printHelpItem("convtime [vbus|vsh|temp <0..7>]", "Set conversion time per channel");
+  printHelpItem("convtime [vbus|vsh|vshunt|temp <0..7>]", "Set conversion time per channel");
   printHelpItem("averaging [0..7]", "Set averaging count");
   printHelpItem("adcrange [0|1]", "Set shunt ADC range");
   printHelpItem("cal [shunt_ohm max_current_a]", "Show calibration; fixed profile rejects runtime changes");
@@ -1184,7 +1167,7 @@ void printHelp() {
   printHelpItem("cfg / settings", "Show active settings");
   printHelpItem("addr [0x40..0x4F]", "Show or set target INA228 address");
   printHelpItem("init [0x40..0x4F]", "Re-initialize device at current or given address");
-  printHelpItem("end", "Shutdown driver");
+  printHelpItem("end", "End driver session without changing hardware mode");
   printHelpItem("reset", "Software reset device");
   printHelpItem("reset_start / reset_step <budget>", "Start/advance cooperative reset job");
   printHelpItem("verify_start / verify_step <budget>", "Start/advance read-only configuration verification");
@@ -1730,7 +1713,7 @@ void processCommand(char* cmd) {
     char valueText[16] = {};
     uint32_t value = 0;
     if (!splitTwoArgs(arg, which, sizeof(which), valueText, sizeof(valueText))) {
-      rejectInvalidCommand("Usage: convtime vbus|vsh|temp <0..7>");
+      rejectInvalidCommand("Usage: convtime vbus|vsh|vshunt|temp <0..7>");
       return;
     }
     if (!parseU32(valueText, value) || value > 7U) {
@@ -1747,7 +1730,7 @@ void processCommand(char* cmd) {
       st = device.setTempConvTime(ct);
     } else {
       hilCommandStatus = INA228::Err::INVALID_PARAM;
-      std::printf("Invalid target: %s (use vbus|vsh|temp)\n", which);
+      std::printf("Invalid target: %s (use vbus|vsh|vshunt|temp)\n", which);
       return;
     }
     std::printf("setConvTime(%s, %s): %s\n", which, convTimeToStr(ct), errToStr(st.code));
@@ -1896,7 +1879,7 @@ void processCommand(char* cmd) {
   } else if (std::strcmp(cmd, "end") == 0) {
     device.end();
     activeOperationId = 0U;
-    std::printf("Device shut down.\n");
+    std::printf("Driver session ended. Hardware mode unchanged.\n");
   } else if (std::strcmp(cmd, "reset") == 0) {
     INA228::JobResult result{};
     INA228::Status st = runOwnerJob(INA228::JobKind::RESET, result);
@@ -2173,11 +2156,11 @@ void processCommand(char* cmd) {
   }
 }
 
-bool initExample() {
+void initExample() {
   std::printf("=== INA228 ESP-IDF Bringup Example ===\n");
-  if (!ina228IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS, selectedAddress)) {
+  if (!ina228IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, selectedAddress)) {
     std::printf("Failed to initialize I2C: %s\n", esp_err_to_name(ina228IdfLastError()));
-    return false;
+    return;
   }
   std::printf("I2C initialized (SDA=%d, SCL=%d)\n", I2C_SDA, I2C_SCL);
   scanBus();
@@ -2188,19 +2171,18 @@ bool initExample() {
     std::printf("Failed to initialize device\n");
     printStatus(st);
     std::printf("Device remains uninitialized. Use scanina, addr <0x40-0x4F>, and init [addr].\n");
-    return false;
+    return;
   }
   std::printf("Device initialized successfully at 0x%02X\n", configuredAddress());
   std::printf("CURRENT_LSB: %.9f A\n", device.currentLsb());
   std::printf("Conv time: ~%lu ms\n", static_cast<unsigned long>(device.estimateConversionTimeMs()));
   printDriverHealth();
-  return true;
 }
 
 }  // namespace
 
 extern "C" void app_main(void) {
-  (void)initExample();
+  initExample();
   printHelp();
   std::printf("> ");
   std::fflush(stdout);

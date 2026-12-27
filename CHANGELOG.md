@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Arduino CLI rejects negative addresses that could wrap to a valid
+  device address. Both CLIs now explain that `end` leaves the hardware mode
+  unchanged, avoid reporting a missing device when its identity probe succeeds,
+  and list the `vshunt` alias in conversion-time help.
 - Converted and triggered samples now report live overflow flags even when
   neither accumulator is read. Raw samples keep both totals invalid without
   calibration.

@@ -364,7 +364,7 @@ def feature_sweep_steps() -> tuple[Step, ...]:
              "reject unknown command with framed status", "targeted", expect_failure=True),
         Step("init 0x50", ("Invalid address", "INVALID_PARAM"),
              "reject invalid init address", "targeted", expect_failure=True),
-        Step("end", ("Device shut down",), "end driver", "targeted"),
+        Step("end", ("Driver session ended. Hardware mode unchanged.",), "end driver", "targeted"),
         Step("vbus", ("NOT_INITIALIZED",),
              "read after end must fail visibly", "targeted", expect_failure=True),
         Step("init", ("initialize", "OK"), "reinitialize configured device", "targeted"),

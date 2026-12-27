@@ -24,14 +24,8 @@
 // ============================================================================
 
 struct StressStats {
-  bool active = false;
-  uint32_t startMs = 0;
-  uint32_t endMs = 0;
-  int target = 0;
-  int attempts = 0;
   int success = 0;
   uint32_t errors = 0;
-  bool hasSample = false;
   float minVbus = 0.0f;
   float maxVbus = 0.0f;
   float minCurrent = 0.0f;
@@ -46,7 +40,6 @@ struct StressStats {
 
 INA228::INA228 device;
 bool verboseMode = false;
-StressStats stressStats;
 INA228::Err hilCommandStatus = INA228::Err::OK;
 static constexpr uint8_t DEFAULT_I2C_ADDRESS = board::INA228_I2C_ADDR;
 static constexpr uint8_t INA228_ADDR_MIN = 0x40;
@@ -271,22 +264,6 @@ void scanIna228Addresses() {
   Serial.printf("  Healthy INA228 devices: %u\n", healthyCount);
 }
 
-uint8_t detectHealthyIna228Addresses(ProbeSnapshot* matches, uint8_t maxMatches) {
-  uint8_t count = 0;
-  for (uint8_t address = INA228_ADDR_MIN; address <= INA228_ADDR_MAX; ++address) {
-    ProbeSnapshot snapshot{};
-    const INA228::Status st = probeAddressRaw(address, snapshot);
-    if (!st.ok()) {
-      continue;
-    }
-    if (count < maxMatches) {
-      matches[count] = snapshot;
-    }
-    count++;
-  }
-  return count;
-}
-
 uint32_t allocateRequestToken() {
   const uint32_t token = nextRequestToken;
   ++nextRequestToken;
@@ -405,29 +382,7 @@ INA228::Status runOwnerJob(INA228::JobKind kind, INA228::JobResult& result) {
   }
 }
 
-bool parseAddressArg(const String& text, uint8_t& outAddress) {
-  String trimmed = text;
-  trimmed.trim();
-  if (trimmed.length() == 0) {
-    return false;
-  }
-
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(trimmed.c_str(), &end, 0);
-  if (end == nullptr || *end != '\0' || value > 0xFFUL) {
-    return false;
-  }
-
-  const uint8_t address = static_cast<uint8_t>(value);
-  if (!isValidIna228Address(address)) {
-    return false;
-  }
-
-  outAddress = address;
-  return true;
-}
-
-INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
+INA228::Status initializeAtAddress(uint8_t address) {
   selectedAddress = address;
   device.end();
   activeOperationId = 0U;
@@ -437,39 +392,35 @@ INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
   if (st.ok()) {
     st = runOwnerJob(INA228::JobKind::INITIALIZE, result);
   }
-  if (st.ok()) {
-    selectedAddress = address;
+  return st;
+}
+
+INA228::Status initializeDevice(uint8_t address, bool allowAutoDetectFallback) {
+  const INA228::Status st = initializeAtAddress(address);
+  if (st.ok() || !allowAutoDetectFallback) {
     return st;
   }
 
-  if (!allowAutoDetectFallback) {
-    return st;
+  uint8_t matches[INA228_ADDR_MAX - INA228_ADDR_MIN + 1U] = {};
+  uint8_t count = 0;
+  for (uint8_t candidate = INA228_ADDR_MIN; candidate <= INA228_ADDR_MAX; ++candidate) {
+    ProbeSnapshot snapshot{};
+    if (probeAddressRaw(candidate, snapshot).ok()) {
+      matches[count++] = candidate;
+    }
   }
-
-  ProbeSnapshot matches[16] = {};
-  const uint8_t count = detectHealthyIna228Addresses(matches, 16);
-  if (count == 1U && matches[0].address != address) {
+  if (count == 1U && matches[0] != address) {
     LOGW("Configured address 0x%02X failed; detected INA228 at 0x%02X",
-         address, matches[0].address);
-    selectedAddress = matches[0].address;
-    device.end();
-    activeOperationId = 0U;
-    st = device.bind(makeExampleConfig(matches[0].address));
-    if (st.ok()) {
-      st = runOwnerJob(INA228::JobKind::INITIALIZE, result);
-    }
-    if (st.ok()) {
-      selectedAddress = matches[0].address;
-    }
-    return st;
+         address, matches[0]);
+    return initializeAtAddress(matches[0]);
   }
 
   if (count > 1U) {
     LOGW("Multiple INA228 devices detected on the bus; choose address explicitly with init <addr>");
     for (uint8_t i = 0; i < count; ++i) {
-      LOGI("INA228 candidate at 0x%02X", matches[i].address);
+      LOGI("INA228 candidate at 0x%02X", matches[i]);
     }
-  } else {
+  } else if (count == 0U) {
     LOGW("No healthy INA228 detected on addresses 0x40-0x4F");
   }
 
@@ -724,6 +675,19 @@ bool parseU32(const String& token, uint32_t& out) {
     return false;
   }
   out = static_cast<uint32_t>(value);
+  return true;
+}
+
+bool parseAddressArg(const String& text, uint8_t& outAddress) {
+  uint32_t value = 0;
+  if (!parseU32(text, value) || value > 0xFFU) {
+    return false;
+  }
+  const uint8_t address = static_cast<uint8_t>(value);
+  if (!isValidIna228Address(address)) {
+    return false;
+  }
+  outAddress = address;
   return true;
 }
 
@@ -1215,117 +1179,91 @@ void printVerboseState() {
 // Stress Test
 // ============================================================================
 
-void resetStressStats(int target) {
-  stressStats.active = true;
-  stressStats.startMs = millis();
-  stressStats.endMs = 0;
-  stressStats.target = target;
-  stressStats.attempts = 0;
-  stressStats.success = 0;
-  stressStats.errors = 0;
-  stressStats.hasSample = false;
-  stressStats.minVbus = std::numeric_limits<float>::max();
-  stressStats.maxVbus = std::numeric_limits<float>::lowest();
-  stressStats.minCurrent = std::numeric_limits<float>::max();
-  stressStats.maxCurrent = std::numeric_limits<float>::lowest();
-  stressStats.minPower = std::numeric_limits<float>::max();
-  stressStats.maxPower = std::numeric_limits<float>::lowest();
-  stressStats.sumVbus = 0.0;
-  stressStats.sumCurrent = 0.0;
-  stressStats.sumPower = 0.0;
-  stressStats.lastError = INA228::Status::Ok();
-}
-
-void noteStressError(const INA228::Status& st) {
-  stressStats.errors++;
-  stressStats.lastError = st;
+void noteStressError(StressStats& stats, const INA228::Status& st) {
+  stats.errors++;
+  stats.lastError = st;
   if (hilCommandStatus == INA228::Err::OK) {
     hilCommandStatus = st.code;
   }
 }
 
-void updateStressStats(const INA228::Measurement& m) {
-  if (!stressStats.hasSample) {
-    stressStats.minVbus = m.busVoltageV;
-    stressStats.maxVbus = m.busVoltageV;
-    stressStats.minCurrent = m.currentA;
-    stressStats.maxCurrent = m.currentA;
-    stressStats.minPower = m.powerW;
-    stressStats.maxPower = m.powerW;
-    stressStats.hasSample = true;
+void updateStressStats(StressStats& stats, const INA228::Measurement& m) {
+  if (stats.success == 0) {
+    stats.minVbus = m.busVoltageV;
+    stats.maxVbus = m.busVoltageV;
+    stats.minCurrent = m.currentA;
+    stats.maxCurrent = m.currentA;
+    stats.minPower = m.powerW;
+    stats.maxPower = m.powerW;
   } else {
-    if (m.busVoltageV < stressStats.minVbus) stressStats.minVbus = m.busVoltageV;
-    if (m.busVoltageV > stressStats.maxVbus) stressStats.maxVbus = m.busVoltageV;
-    if (m.currentA < stressStats.minCurrent) stressStats.minCurrent = m.currentA;
-    if (m.currentA > stressStats.maxCurrent) stressStats.maxCurrent = m.currentA;
-    if (m.powerW < stressStats.minPower) stressStats.minPower = m.powerW;
-    if (m.powerW > stressStats.maxPower) stressStats.maxPower = m.powerW;
+    if (m.busVoltageV < stats.minVbus) stats.minVbus = m.busVoltageV;
+    if (m.busVoltageV > stats.maxVbus) stats.maxVbus = m.busVoltageV;
+    if (m.currentA < stats.minCurrent) stats.minCurrent = m.currentA;
+    if (m.currentA > stats.maxCurrent) stats.maxCurrent = m.currentA;
+    if (m.powerW < stats.minPower) stats.minPower = m.powerW;
+    if (m.powerW > stats.maxPower) stats.maxPower = m.powerW;
   }
 
-  stressStats.sumVbus += m.busVoltageV;
-  stressStats.sumCurrent += m.currentA;
-  stressStats.sumPower += m.powerW;
-  stressStats.success++;
+  stats.sumVbus += m.busVoltageV;
+  stats.sumCurrent += m.currentA;
+  stats.sumPower += m.powerW;
+  stats.success++;
 }
 
-void finishStressStats() {
-  stressStats.active = false;
-  stressStats.endMs = millis();
-  const uint32_t durationMs = stressStats.endMs - stressStats.startMs;
-
+void printStressStats(const StressStats& stats, int count, uint32_t durationMs) {
   Serial.println("=== Stress Summary ===");
-  Serial.printf("  Target: %d\n", stressStats.target);
-  Serial.printf("  Attempts: %d\n", stressStats.attempts);
+  Serial.printf("  Target: %d\n", count);
+  Serial.printf("  Attempts: %d\n", count);
   Serial.printf("  Success: %s%d%s\n",
-                goodIfNonZeroColor(static_cast<uint32_t>(stressStats.success)),
-                stressStats.success,
+                goodIfNonZeroColor(static_cast<uint32_t>(stats.success)),
+                stats.success,
                 LOG_COLOR_RESET);
   Serial.printf("  Errors: %s%lu%s\n",
-                goodIfZeroColor(stressStats.errors),
-                static_cast<unsigned long>(stressStats.errors),
+                goodIfZeroColor(stats.errors),
+                static_cast<unsigned long>(stats.errors),
                 LOG_COLOR_RESET);
   Serial.printf("  Duration: %lu ms\n", static_cast<unsigned long>(durationMs));
   if (durationMs > 0) {
-    const float rate = 1000.0f * static_cast<float>(stressStats.attempts) /
+    const float rate = 1000.0f * static_cast<float>(count) /
                        static_cast<float>(durationMs);
     Serial.printf("  Rate: %.2f samples/s\n", rate);
   }
 
-  if (stressStats.success > 0) {
-    const float avgVbus = static_cast<float>(stressStats.sumVbus / stressStats.success);
-    const float avgCurrent = static_cast<float>(stressStats.sumCurrent / stressStats.success);
-    const float avgPower = static_cast<float>(stressStats.sumPower / stressStats.success);
+  if (stats.success > 0) {
+    const float avgVbus = static_cast<float>(stats.sumVbus / stats.success);
+    const float avgCurrent = static_cast<float>(stats.sumCurrent / stats.success);
+    const float avgPower = static_cast<float>(stats.sumPower / stats.success);
     Serial.printf("  Vbus V:    min=%.4f avg=%.4f max=%.4f\n",
-                  stressStats.minVbus, avgVbus, stressStats.maxVbus);
+                  stats.minVbus, avgVbus, stats.maxVbus);
     Serial.printf("  Current A: min=%.6f avg=%.6f max=%.6f\n",
-                  stressStats.minCurrent, avgCurrent, stressStats.maxCurrent);
+                  stats.minCurrent, avgCurrent, stats.maxCurrent);
     Serial.printf("  Power W:   min=%.6f avg=%.6f max=%.6f\n",
-                  stressStats.minPower, avgPower, stressStats.maxPower);
+                  stats.minPower, avgPower, stats.maxPower);
   } else {
     Serial.println("  No valid samples");
   }
 
-  if (!stressStats.lastError.ok()) {
-    Serial.printf("  Last error: %s\n", errToStr(stressStats.lastError.code));
-    if (stressStats.lastError.msg && stressStats.lastError.msg[0]) {
-      Serial.printf("  Message: %s\n", stressStats.lastError.msg);
+  if (!stats.lastError.ok()) {
+    Serial.printf("  Last error: %s\n", errToStr(stats.lastError.code));
+    if (stats.lastError.msg && stats.lastError.msg[0]) {
+      Serial.printf("  Message: %s\n", stats.lastError.msg);
     }
   }
 }
 
 void runStress(int count) {
-  resetStressStats(count);
+  StressStats stats{};
+  const uint32_t startMs = millis();
 
   for (int i = 0; i < count; ++i) {
     device.tick(millis());
     INA228::Measurement m{};
     INA228::Status st = device.readMeasurement(m);
-    stressStats.attempts++;
 
     if (st.ok()) {
-      updateStressStats(m);
+      updateStressStats(stats, m);
     } else {
-      noteStressError(st);
+      noteStressError(stats, st);
       if (verboseMode) {
         Serial.printf("  [%d] failed: %s\n", i, errToStr(st.code));
       }
@@ -1334,7 +1272,7 @@ void runStress(int count) {
     delay(1);
   }
 
-  finishStressStats();
+  printStressStats(stats, count, millis() - startMs);
 }
 
 void runStressMix(int count) {
@@ -1644,7 +1582,7 @@ void printHelp() {
 
   cli::printHelpSection("Configuration");
   cli::printHelpItem("mode [0..15]", "Set or show operating mode");
-  cli::printHelpItem("convtime [vbus|vsh|temp <0..7>]", "Set conversion time per channel");
+  cli::printHelpItem("convtime [vbus|vsh|vshunt|temp <0..7>]", "Set conversion time per channel");
   cli::printHelpItem("averaging [0..7]", "Set averaging count");
   cli::printHelpItem("adcrange [0|1]", "Set shunt ADC range");
   cli::printHelpItem("cal [shunt_ohm max_current_a]", "Show calibration; fixed profile rejects runtime changes");
@@ -1654,7 +1592,7 @@ void printHelp() {
   cli::printHelpItem("cfg / settings", "Show active settings");
   cli::printHelpItem("addr [0x40..0x4F]", "Show or set target INA228 address");
   cli::printHelpItem("init [0x40..0x4F]", "Re-initialize device at current or given address");
-  cli::printHelpItem("end", "Shutdown driver");
+  cli::printHelpItem("end", "End driver session without changing hardware mode");
   cli::printHelpItem("reset", "Software reset device");
   cli::printHelpItem("reset_start / reset_step <budget>", "Start/advance cooperative reset job");
   cli::printHelpItem("verify_start / verify_step <budget>", "Start/advance read-only configuration verification");
@@ -1996,14 +1934,14 @@ void processCommand(const String& cmdLine) {
     args.trim();
     const int split = args.indexOf(' ');
     if (split < 0) {
-      rejectInvalidCommand("Usage: convtime vbus|vsh|temp <0..7>");
+      rejectInvalidCommand("Usage: convtime vbus|vsh|vshunt|temp <0..7>");
       return;
     }
     const String which = args.substring(0, split);
     String value = args.substring(split + 1);
     value.trim();
-    int32_t val = 0;
-    if (!parseI32(value, val) || val < 0 || val > 7) {
+    uint32_t val = 0;
+    if (!parseU32(value, val) || val > 7U) {
       rejectInvalidCommand("Invalid conversion time index (0-7)");
       return;
     }
@@ -2017,7 +1955,7 @@ void processCommand(const String& cmdLine) {
       st = device.setTempConvTime(ct);
     } else {
       hilCommandStatus = INA228::Err::INVALID_PARAM;
-      LOGW("Invalid target: %s (use vbus|vsh|temp)", which.c_str());
+      LOGW("Invalid target: %s (use vbus|vsh|vshunt|temp)", which.c_str());
       return;
     }
     LOGI("setConvTime(%s, %s): %s%s%s",
@@ -2052,8 +1990,8 @@ void processCommand(const String& cmdLine) {
   }
 
   if (cmd.startsWith("averaging ")) {
-    int32_t val = 0;
-    if (!parseI32(cmd.substring(10), val) || val < 0 || val > 7) {
+    uint32_t val = 0;
+    if (!parseU32(cmd.substring(10), val) || val > 7U) {
       rejectInvalidCommand("Invalid averaging index (0-7)");
       return;
     }
@@ -2076,8 +2014,8 @@ void processCommand(const String& cmdLine) {
   }
 
   if (cmd.startsWith("adcrange ")) {
-    int32_t val = 0;
-    if (!parseI32(cmd.substring(9), val) || val < 0 || val > 1) {
+    uint32_t val = 0;
+    if (!parseU32(cmd.substring(9), val) || val > 1U) {
       rejectInvalidCommand("Invalid ADC range (0 or 1)");
       return;
     }
@@ -2259,7 +2197,7 @@ void processCommand(const String& cmdLine) {
   if (cmd == "end") {
     device.end();
     activeOperationId = 0U;
-    LOGI("Device shut down.");
+    LOGI("Driver session ended. Hardware mode unchanged.");
     return;
   }
 
