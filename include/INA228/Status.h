@@ -41,7 +41,7 @@ enum class Err : uint8_t {
   HARDWARE_STATE_UNKNOWN,    ///< Hardware is not verified against desired state
   CONFIG_MISMATCH,           ///< Register readback did not match desired state
   RESULT_NOT_AVAILABLE,      ///< No unconsumed terminal result is available
-  STALE_RESULT,              ///< Requested operation ID does not match the result
+  STALE_RESULT,              ///< Operation ID mismatch or raw sample with stale scale or generation
   UNSUPPORTED_REVISION,      ///< INA228 die matched, but revision is unsupported
   OPERATION_TIMEOUT          ///< External owner cancelled at its operation deadline
 };

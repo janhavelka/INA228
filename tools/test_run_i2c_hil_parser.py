@@ -179,6 +179,22 @@ def test_expected_rejection_is_fail_closed() -> None:
     )
 
 
+def test_replay_pauses_and_pending_measurements_fail_closed() -> None:
+    plan = runner.selected_steps("exhaustive") + runner.SOAK_STEPS
+    for step in plan:
+        if step.expect_failure:
+            continue
+        if step.command in {"init", "recover", "reset_step 15", "selftest"}:
+            assert_equal(step.pause_after_s, 0.05, step.command)
+        if step.command.split()[0] in {"read", "vshunt", "current", "power", "stress", "stress_mix"}:
+            pending = ("Wait for a conversion with shunt and bus enabled, then repeat the command.\n"
+                       "  Status: MEASUREMENT_NOT_READY\n")
+            assert_equal(runner.classify_step(pending, step), "FAIL", step.command)
+            # Even an otherwise complete summary cannot override the status.
+            assert_equal(runner.classify_step(" ".join(step.expected) + "\n" + pending, step),
+                         "FAIL", step.command)
+
+
 def test_failure_runs_reset_on_every_non_failure() -> None:
     step = runner.Step("vbus", ("Vbus",), "sample")
     results = (
@@ -644,6 +660,7 @@ def main() -> int:
         test_serial_commands_require_full_write_without_host_drain,
         test_frame_completion_requires_a_full_terminated_trailer,
         test_expected_rejection_is_fail_closed,
+        test_replay_pauses_and_pending_measurements_fail_closed,
         test_failure_runs_reset_on_every_non_failure,
         test_executed_command_count_excludes_not_run_rows,
         test_framework_and_provenance_contract,

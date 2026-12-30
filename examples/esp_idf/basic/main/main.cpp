@@ -761,13 +761,33 @@ double powerLimitToW(uint16_t raw, float currentLsb) {
          static_cast<double>(currentLsb);
 }
 
-void printMeasurement() {
-  INA228::Measurement m;
-  INA228::Status st = device.readMeasurement(m);
-  if (!st.ok()) {
-    printStatus(st);
-    return;
+const char* measurementReadyNote() {
+  INA228::SettingsSnapshot settings{};
+  (void)device.getSettings(settings);
+  if (settings.triggeredConversionPending) {
+    return "Poll ready_step 1 until ready, then repeat the command.";
   }
+  if (settings.mode == INA228::Mode::CONT_SHUNT_BUS || settings.mode == INA228::Mode::CONT_ALL) {
+    return "Wait for a conversion with shunt and bus enabled, then repeat the command.";
+  }
+  return "Run trigger 7, then ready_step 1. Repeat the command when ready.";
+}
+
+INA228::Status readMeasurementForCommand(INA228::Measurement& m) {
+  const INA228::Status st = device.readMeasurement(m);
+  if (!st.ok()) {
+    if (st.is(INA228::Err::MEASUREMENT_NOT_READY)) {
+      std::printf("%s\n", measurementReadyNote());
+    }
+    printStatus(st);
+  }
+  return st;
+}
+
+void printMeasurement() {
+  INA228::Measurement m{};
+  if (!readMeasurementForCommand(m).ok()) return;
+
   std::printf("  Vbus:    %.4f V\n", m.busVoltageV);
   std::printf("  Vshunt:  %.7f V\n", m.shuntVoltageV);
   std::printf("  Temp:    %.2f C\n", m.temperatureC);
@@ -1251,6 +1271,9 @@ void printStressFailures(const INA228::Status& firstFailure,
 }
 
 void runStress(uint32_t count) {
+  INA228::Measurement initial{};
+  if (!readMeasurementForCommand(initial).ok()) return;
+
   const uint32_t start = nowMs();
   HealthSnapshot before;
   before.capture();
@@ -1297,6 +1320,9 @@ void runStress(uint32_t count) {
 }
 
 void runStressMix(uint32_t count) {
+  INA228::Measurement initial{};
+  if (!readMeasurementForCommand(initial).ok()) return;
+
   const uint32_t start = nowMs();
   HealthSnapshot before;
   before.capture();
@@ -1464,16 +1490,26 @@ void runSelfTest() {
 
   INA228::Measurement m{};
   st = device.readMeasurement(m);
-  reportSelftest(stats, "readMeasurement", st.ok(), st.ok() ? "" : errToStr(st.code));
-  const bool measurementInRange =
-      (m.busVoltageV >= -0.5f && m.busVoltageV <= 86.0f) &&
-      (m.temperatureC > -60.0f && m.temperatureC < 200.0f);
-  reportSelftest(stats, "measurement in plausible range",
-                 st.ok() && measurementInRange);
+  if (st.is(INA228::Err::MEASUREMENT_NOT_READY)) {
+    const char* note = measurementReadyNote();
+    skipSelftest(stats, "readMeasurement", note);
+    skipSelftest(stats, "measurement in plausible range", note);
+  } else {
+    reportSelftest(stats, "readMeasurement", st.ok(), st.ok() ? "" : errToStr(st.code));
+    const bool measurementInRange =
+        (m.busVoltageV >= -0.5f && m.busVoltageV <= 86.0f) &&
+        (m.temperatureC > -60.0f && m.temperatureC < 200.0f);
+    reportSelftest(stats, "measurement in plausible range",
+                   st.ok() && measurementInRange);
+  }
 
   INA228::RawSample raw{};
   st = device.readRawSample(raw);
-  reportSelftest(stats, "readRawSample", st.ok(), st.ok() ? "" : errToStr(st.code));
+  if (st.is(INA228::Err::MEASUREMENT_NOT_READY)) {
+    skipSelftest(stats, "readRawSample", measurementReadyNote());
+  } else {
+    reportSelftest(stats, "readRawSample", st.ok(), st.ok() ? "" : errToStr(st.code));
+  }
 
   INA228::Mode timingMode = INA228::Mode::SHUTDOWN;
   st = device.getMode(timingMode);

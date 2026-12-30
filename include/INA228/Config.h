@@ -43,8 +43,13 @@ using I2cWriteReadFn = Status (*)(uint8_t addr, const uint8_t* txData, size_t tx
 /// @brief Optional monotonic millisecond timestamp callback.
 /// @param user User context pointer passed through from Config
 /// @return Current monotonic milliseconds
-/// @note This hook and explicit timestamps passed to pollJob(), tick(), and
-/// readiness APIs must use the same wrap-safe monotonic millisecond domain.
+/// @note Use one wrap-safe monotonic clock with 1 ms or finer resolution,
+/// expressed in whole milliseconds. This applies to the hook and all timestamps
+/// passed to pollJob(), tick(), pollConversionReady(), pollMeasurementReady()
+/// and their wrappers, even without the hook. The clock must advance in 1 ms
+/// steps. Polls may be farther apart. A 100 Hz FreeRTOS tick advances in
+/// 10 ms steps and can end a conversion wait early. On ESP-IDF use
+/// `esp_timer_get_time() / 1000`.
 /// After a successful blocking write that starts a timed device action, the
 /// hook is sampled after the transport callback returns. If unset, health
 /// timestamps use 0 and the next explicit caller timestamp anchors the full
@@ -152,7 +157,7 @@ struct Config {
   void* i2cUser = nullptr;               ///< User context for callbacks
 
   // === Timing Hooks (optional) ===
-  NowMsFn nowMs = nullptr;               ///< Optional monotonic millisecond source
+  NowMsFn nowMs = nullptr;               ///< Optional clock with 1 ms steps. See NowMsFn.
   void* timeUser = nullptr;              ///< User context for timing hook
 
   // === Device Settings ===

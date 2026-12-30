@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `RawSample` now records `configurationGeneration` and `scaleStale`. Rebuild
+  consumers with the updated headers. Each instance rejects its own samples
+  from an earlier range, calibration or session with `STALE_RESULT` after
+  refresh. It cannot verify caller-staged counts or another instance's samples.
+- `JobSnapshot` configuration generations now continue across `end()` and
+  `bind()`. Repeating identical legacy calibration keeps the generation and
+  saved samples valid. It still ends accumulation and sets `thresholdsDirty`.
+- After `begin()`, cooperative initialization, `recover()`, software reset
+  or a range change, shunt voltage, current, power, `readMeasurement()` and
+  `readIntegerSample()` now return `MEASUREMENT_NOT_READY` until a new
+  conversion is confirmed. This includes replay with unchanged settings.
+  Conversion estimates are nominal. See the [timing and readiness
+  guidance](README.md#when-measurements-are-ready) for oscillator tolerance
+  and initial delay. In shutdown, call `triggerConversion(Mode::TRIG_ALL)`
+  and use `pollMeasurementReady()`.
+- Both example CLIs explain when to poll a pending trigger, wait for a
+  continuous conversion or run `trigger 7`. On `MEASUREMENT_NOT_READY`,
+  `selftest` skips the measurement and range checks. It skips the raw check
+  only if that read also reports pending. `stress` and `stress_mix` check
+  readiness before the loop. The HIL runner allows 50 ms after setup and
+  replay. A not-ready read or stress command still fails the step.
+- Changing range or legacy calibration adds one `ADC_CONFIG` write in
+  continuous shunt modes or for an unconfirmed shunt trigger. This restarts
+  the conversion and its wait even if the chip has finished the one-shot.
+  While a refresh is pending, `pollMeasurementReady()` and `readShuntVoltage()`
+  can read `DIAG_ALRT` in continuous mode and clear live flags.
+- A pending refresh takes precedence over `MATH_OVERFLOW` and returns
+  `MEASUREMENT_NOT_READY` without reading `DIAG_ALRT` in shutdown.
 - An observed ENERGY or CHARGE wrap now invalidates that channel until a
   verified accumulator reset, even after a raw read clears the hardware bit
   or the application acknowledges the event. Sample overflow flags still
@@ -24,6 +52,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Configuration readback could succeed while the chip still held reset
+  values or counts from an earlier range or calibration. Interpreting
+  wide-range counts at the narrow scale reported only a quarter of the
+  actual shunt voltage.
+- An inconclusive verification read of `DIAG_ALRT` no longer releases an
+  unfinished trigger. Take the failed result and use `pollMeasurementReady()`.
+  If the flag was lost, a successful readiness read can confirm completion
+  after the upper time bound. The clock hook and explicit timestamps must
+  use the same monotonic clock with 1 ms steps, even when polling less often.
+- A legacy calibration change now blocks current and power until fresh
+  counts arrive. Shunt voltage keeps its scale. On write failure, restore
+  the old settings with `recover()` and follow the
+  [measurement readiness rule](README.md#when-measurements-are-ready).
 - The Arduino CLI rejects negative addresses that could wrap to a valid
   device address. Both CLIs now explain that `end` leaves the hardware mode
   unchanged, avoid reporting a missing device when its identity probe succeeds,

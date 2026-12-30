@@ -82,7 +82,7 @@ it is required.
 | `charge` | Read accumulated charge; valid only under continuous-accumulation conditions. |
 | `ready` | Read the live conversion-ready flag once any trigger wait has elapsed. |
 | `trigger [mode]` | Trigger a single conversion; optional mode is `1`-`7`. |
-| `ready_step <1..255>` | Poll a tracked trigger. With no pending trigger this reports ready without I2C, even in shutdown. It does not establish freshness. |
+| `ready_step <1..255>` | Poll a tracked trigger. In continuous mode, one `DIAG_ALRT` read checks `CNVRF` if the mode can refresh stale counts. Otherwise an idle driver reports ready without I2C, even in shutdown. |
 | `sample_step <0..255>` | Start or advance an instantaneous sample by at most the specified I2C-transfer budget. |
 
 ### Configuration and cooperative jobs
@@ -92,7 +92,7 @@ it is required.
 | `mode [0..15]` | Show or set the INA228 operating mode. |
 | `convtime [vbus\|vsh\|vshunt\|temp <0..7>]` | Show conversion times or set one channel's conversion-time index. |
 | `averaging [0..7]` | Show or set the averaging index. |
-| `adcrange [0\|1]` | Show or set the shunt ADC range. The active calibration contract can reject an incompatible range. |
+| `adcrange [0\|1]` | Show or set the shunt ADC range. Calibration can reject an incompatible range. A change restarts continuous shunt conversion or an unconfirmed shunt trigger and its wait, even if the chip has finished the one-shot. |
 | `cal [shunt_ohm max_current_a]` | Show calibration. With the fixed-unit profile the library rejects runtime changes with `INVALID_CONFIG`; see [fixed calibration](#fixed-demo-calibration-contract). |
 | `tempco [0..16383]` | Show or set the shunt temperature coefficient. |
 | `tempcomp [0\|1]` | Show or enable/disable temperature compensation. |
@@ -154,13 +154,13 @@ job. Finish the matching `*_step` sequence before using those commands.
 | `probe` | Probe the initialized address, or the selected address before initialization. The CLI adds a destructive `DIAG_ALRT` read to the raw identity checks. On an initialized device this goes through the driver to preserve evidence. |
 | `recover` | Invalidate cached hardware state and run bounded reinitialization. Rejected during an active cooperative operation. |
 | `verbose [0\|1]` | Show or set verbose example output. |
-| `stress [1..100000]` | Run `N` measurement cycles; default is 10. |
-| `stress_mix [1..100000]` | Run `N` mixed-operation cycles; default is 50. |
+| `stress [1..100000]` | Check one measurement, then run `N` measurement cycles. The default is 10. |
+| `stress_mix [1..100000]` | Check one measurement, then run `N` mixed operations. The default is 50. |
 | `hilrun <token> <seq> <cmd>` | Execute one inner command inside a machine-readable HIL frame. |
 | `xfer_reset` | Reset example-transport read/write counters. |
 | `xfer_stats` | Print example-transport counters. |
 | `xfer_assert <r> <w> <t>` | Assert exact read, write, and total transport counts. |
-| `selftest` | Read diagnostics including `DIAG_ALRT`. The test reinitializes the driver and invalidates the accumulation epoch. |
+| `selftest` | Read diagnostics including `DIAG_ALRT`. If `readMeasurement` returns `MEASUREMENT_NOT_READY`, it and its range check show `[SKIP]`. `readRawSample` shows `[SKIP]` only if it returns that status itself. Other read errors give `[FAIL]`. The test reinitializes the driver and invalidates the accumulation epoch. |
 
 Stress counts must be positive and are capped at 100000 by the example. Stress
 commands are diagnostics, not qualification or lifetime tests.
@@ -191,6 +191,29 @@ The fixed-unit planner checks positive current capacity at the programmed
 an `adcrange` change that would exceed the shunt or current-register range
 returns `INVALID_CONFIG` before any write.
 
+The [measurement readiness rule](../README.md#when-measurements-are-ready)
+applies after `init`, completed `apply_start` / `apply_step`, `recover`,
+`selftest`, a range change or software reset (`reset` or `reset_start` /
+`reset_step`). If a trigger is pending, poll `ready_step 1` until ready, then
+repeat the command without restarting the trigger. If the measurement still
+needs a refresh and no trigger is pending, follow the current mode.
+
+- In continuous modes 11 and 15, wait for a conversion with shunt and bus
+  enabled, then repeat the command.
+- In every other mode, run `trigger 7`, poll `ready_step 1` until ready, then
+  repeat the command. This includes an idle one-shot that omitted either channel.
+
+When both reads return `MEASUREMENT_NOT_READY`, `selftest` skips all three
+measurement checks. During a scale refresh alone, `readRawSample` can still
+pass with older counts while the other two checks show `[SKIP]`.
+
+`read`, `stress` and `stress_mix` print guidance and the status when the
+first measurement returns `MEASUREMENT_NOT_READY`. Neither stress loop
+starts in that case. Once running, only successful operations count.
+The HIL runner allows 50 ms for default continuous conversion after
+`init`, `recover`, `reset_step 15` and `selftest`. A not-ready read or
+stress command fails the step.
+
 <a id="status-sensitive-and-raw-access"></a>
 
 ## Status-sensitive and raw access
@@ -206,6 +229,8 @@ The following operations therefore need deliberate use:
   accumulator reads, even when both totals are invalid. `diagsnap` retrieves
   the driver's merged evidence without another I2C read and can show older
   overflow bits.
+- While waiting for a continuous shunt conversion after a reset or range change,
+  `vshunt` can also read and clear live `DIAG_ALRT` flags.
 - `current`, `power`, `energy`, and `charge` consume a diagnostic snapshot to
   validate math/overflow state. `ready`, `ready_step`, `timing`, `integer`, and
   `sample_step` can also read `DIAG_ALRT` while checking readiness or producing

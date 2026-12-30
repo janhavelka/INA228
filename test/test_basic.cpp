@@ -3,6 +3,8 @@
 
 #include <unity.h>
 
+#include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <type_traits>
 
@@ -507,6 +509,8 @@ RawSample sentinelRawSample() {
   raw.mathOverflow = true;
   raw.diagAlertValid = true;
   raw.diagAlertRaw = 0x5AA5;
+  raw.configurationGeneration = 23;
+  raw.scaleStale = true;
   return raw;
 }
 
@@ -525,6 +529,8 @@ void assertSentinelRawSample(const RawSample& raw) {
   TEST_ASSERT_TRUE(raw.mathOverflow);
   TEST_ASSERT_TRUE(raw.diagAlertValid);
   TEST_ASSERT_EQUAL_HEX16(0x5AA5u, raw.diagAlertRaw);
+  TEST_ASSERT_EQUAL_UINT32(23, raw.configurationGeneration);
+  TEST_ASSERT_TRUE(raw.scaleStale);
 }
 
 void assertPositiveIntegerSample(const IntegerSample& sample) {
@@ -2217,6 +2223,17 @@ void test_raw_accumulators_require_calibration_even_after_verified_reset() {
   TEST_ASSERT_FALSE(raw.chargeValid);
 }
 
+static void confirmContinuous(INA228::INA228& dev, FakeBus& bus) {
+  bus.nowMs += 4;
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  const bool clearOnRead = bus.clearDiagOnRead;
+  bus.clearDiagOnRead = true;
+  bool ready = false;
+  TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  bus.clearDiagOnRead = clearOnRead;
+}
+
 void test_read_integer_sample_uses_fixed_units_without_accumulators() {
   FakeBus bus;
   INA228::INA228 dev;
@@ -2225,6 +2242,7 @@ void test_read_integer_sample_uses_fixed_units_without_accumulators() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
   loadPositiveMeasurementRegisters(bus);
   bus.diagAlrt = cmd::DIAG_MEMSTAT;
   clearReadHistory(bus);
@@ -2248,6 +2266,7 @@ void test_convert_raw_sample_uses_fixed_units_without_i2c() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
 
   RawSample raw{};
   raw.vshunt = 0x4BF00;
@@ -2293,6 +2312,7 @@ void test_convert_raw_sample_reports_math_overflow_evidence() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
 
   RawSample raw{};
   raw.diagAlertValid = true;
@@ -2315,6 +2335,7 @@ void test_repeated_current_math_overflow_clears_after_accumulator_reset() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
   bus.reg24[cmd::REG_CURRENT] = 0x100000U;
   bus.diagAlrt = cmd::DIAG_MEMSTAT | cmd::DIAG_MATHOF;
 
@@ -2337,6 +2358,7 @@ void test_20bit_edge_vectors_and_low_nibble_masking() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
 
   struct Case {
     uint32_t raw24;
@@ -2510,6 +2532,7 @@ void test_datasheet_table_8_4_measurement_vectors_and_negative_shunt() {
   // Keep SHUNT_CAL=4050 while leaving room below the rounded CURRENT limit.
   cfg.maxExpectedCurrentA = 9.999f;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
   TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
 
   bus.reg24[cmd::REG_VSHUNT] = 0xB41000U;
@@ -3571,6 +3594,7 @@ void test_fixed_calibration_shortfall_requires_opt_in_before_binding() {
 
   cfg.calibration.allowUnsafePlan = true;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
   TEST_ASSERT_EQUAL_UINT16(1, bus.reg16[cmd::REG_SHUNT_CAL]);
   bus.reg24[cmd::REG_CURRENT] = 0x7FFFF0;
   float current = 0.0f;
@@ -4189,41 +4213,129 @@ void test_verify_configuration_distinguishes_inconclusive_transport_from_disproo
   }
 }
 
-void test_verify_configuration_diag_failure_clears_pending_trigger_timing() {
-  FakeBus bus;
-  INA228::INA228 dev;
-  TEST_ASSERT_TRUE(dev.bind(makeCooperativeConfig(bus)).ok());
-  (void)initializeCooperativeDevice(dev, bus);
-  TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+// Either verification read can lose CNVRF on the wire.
+enum class TriggerCheck { FLAG, READ, TICK, POLL, HOOKLESS, IS_READY, LONGER_DELAY };
 
+static void checkTriggerAfterVerifyFailure(uint8_t position, bool consumed, TriggerCheck path) {
+  FakeBus bus;
+  bus.clearDiagOnRead = true;
+  bus.nowMs = UINT32_MAX - 100U;
+  INA228::INA228 dev;
+  Config cfg = makeCooperativeConfig(bus);
+  cfg.calibration.maxCurrentMilliAmps = 1000;
+  cfg.convDelayMs2 = path == TriggerCheck::LONGER_DELAY ? 0 : 255;
+  if (path == TriggerCheck::HOOKLESS) cfg.nowMs = nullptr;
+  TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+  (void)initializeCooperativeDevice(dev, bus);
+  TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+  bus.reg24[cmd::REG_VBUS] = 0x014000U;  // 1 V retained
+  TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+  const uint32_t start = bus.nowMs;
+  bool ready = true;
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(start, 1, ready).ok());
+  TEST_ASSERT_FALSE(ready);
   SettingsSnapshot settings{};
   TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
   TEST_ASSERT_TRUE(settings.triggeredConversionPending);
 
-  bus.readError = Status::Error(Err::I2C_TIMEOUT,
-                                "verification DIAG timeout", -59);
-  queueNthReadFailure(bus, cmd::REG_DIAG_ALRT,
-                      static_cast<uint8_t>(bus.readMatchCount[
-                          cmd::REG_DIAG_ALRT] + 1U));
-  uint32_t operationId = 0;
-  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(0x4406U, operationId).ok());
-  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).is(Err::I2C_TIMEOUT));
+  clearReadHistory(bus);
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "verification DIAG timeout", -59);
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(0x4406U, id).ok());
+  TEST_ASSERT_TRUE(dev.pollJob(start, position == 1 ? 2 : 6).inProgress());
+  if (consumed) {
+    bus.nowMs = start + 514U;
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    bus.consumeThenFailReadReg = cmd::REG_DIAG_ALRT;
+    bus.consumeThenFailReadMatch = position;
+  } else {
+    queueNthReadFailure(bus, cmd::REG_DIAG_ALRT, position);
+  }
+  TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 1).is(Err::I2C_TIMEOUT));
   JobResult result{};
-  TEST_ASSERT_TRUE(dev.takeJobResult(operationId, result).ok());
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobEffect::INDETERMINATE),
-                          static_cast<uint8_t>(result.job.effect));
-
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(result.job.effect == JobEffect::INDETERMINATE);
+  TEST_ASSERT_EQUAL_INT32(-59, result.job.status.detail);
+  TEST_ASSERT_EQUAL_UINT8(position, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+  TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
   TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
-  TEST_ASSERT_FALSE(settings.triggeredConversionPending);
   TEST_ASSERT_TRUE(settings.initialized);
   TEST_ASSERT_TRUE(dev.isInitialized());
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(HardwareState::SYNCHRONIZED),
-                          static_cast<uint8_t>(dev.hardwareState()));
+  TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::SYNCHRONIZED);
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+  TEST_ASSERT_FALSE(ready);
+  TEST_ASSERT_TRUE(settings.triggeredConversionPending);
+  TEST_ASSERT_EQUAL_UINT32(start, settings.triggeredConversionStartMs);
 
-  bus.reg24[cmd::REG_VBUS] = 0x123450U;
-  float busVoltage = -1.0f;
-  TEST_ASSERT_TRUE(dev.readBusVoltage(busVoltage).ok());
-  TEST_ASSERT_TRUE(busVoltage > 0.0f);
+  float voltage = -1.0f;
+  TEST_ASSERT_TRUE(dev.readBusVoltage(voltage).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, voltage);
+  if (path == TriggerCheck::LONGER_DELAY) {
+    TEST_ASSERT_TRUE(dev.setConversionDelay(255).ok());
+  } else if (path == TriggerCheck::READ || path == TriggerCheck::HOOKLESS) {
+    TEST_ASSERT_TRUE(dev.setConversionDelay(0).ok());
+  }
+  // 510 ms delay, 3 x 1052 us, 60 us wake, oscillator and whole-ms margins.
+  bus.nowMs = start + 522U;
+  TEST_ASSERT_TRUE(dev.readBusVoltage(voltage).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, voltage);
+  TEST_ASSERT_FALSE(wasRegisterRead(bus, cmd::REG_VBUS));
+  TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).ok());
+  TEST_ASSERT_FALSE(ready);
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+  TEST_ASSERT_FALSE(ready);
+
+  bus.reg24[cmd::REG_VBUS] = 0x028000U;
+  if (path == TriggerCheck::FLAG) {
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+  } else {
+    bus.nowMs = start + 523U;
+  }
+  if (path == TriggerCheck::READ) {
+    TEST_ASSERT_TRUE(dev.readBusVoltage(voltage).ok());
+  } else if (path == TriggerCheck::TICK) {
+    dev.tick(bus.nowMs);
+  } else if (path == TriggerCheck::IS_READY) {
+    TEST_ASSERT_TRUE(dev.isConversionReady(ready).ok());
+    TEST_ASSERT_TRUE(ready);
+  } else if (path == TriggerCheck::POLL) {
+    bus.readErrorRemaining = 1;
+    TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).is(Err::I2C_TIMEOUT));
+    TEST_ASSERT_FALSE(ready);
+    TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).ok());
+    TEST_ASSERT_TRUE(ready);
+  } else {
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+    TEST_ASSERT_TRUE(ready);
+  }
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_FALSE(settings.triggeredConversionPending);
+  TEST_ASSERT_TRUE(dev.readBusVoltage(voltage).ok());
+  TEST_ASSERT_EQUAL_FLOAT(2.0f, voltage);
+  float power = -1.0f;
+  TEST_ASSERT_TRUE(dev.readPower(power).ok());
+
+  TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs + 600U, 1, ready).ok());
+  TEST_ASSERT_FALSE(ready);
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs + 600U, 1, ready).ok());
+  TEST_ASSERT_TRUE(ready);
+}
+
+void test_verify_configuration_diag_failure_keeps_trigger_until_completion() {
+  for (uint8_t position : {1, 2}) {
+    checkTriggerAfterVerifyFailure(position, false, TriggerCheck::FLAG);
+    checkTriggerAfterVerifyFailure(position, false, TriggerCheck::LONGER_DELAY);
+    for (bool consumed : {false, true}) {
+      for (TriggerCheck path : {TriggerCheck::READ, TriggerCheck::TICK, TriggerCheck::POLL,
+                                TriggerCheck::HOOKLESS, TriggerCheck::IS_READY}) {
+        checkTriggerAfterVerifyFailure(position, consumed, path);
+      }
+    }
+  }
 }
 
 void test_job_identity_exactly_once_and_rebinding_do_not_leak_context() {
@@ -5028,6 +5140,7 @@ void test_measurement_reports_live_overflow_before_first_accumulator_reset() {
   FakeBus bus;
   INA228::INA228 dev;
   TEST_ASSERT_TRUE(dev.begin(makeCooperativeConfig(bus)).ok());
+  confirmContinuous(dev, bus);
   loadPositiveMeasurementRegisters(bus);
   bus.diagAlrt = cmd::DIAG_MEMSTAT | cmd::DIAG_ENERGYOF | cmd::DIAG_CHARGEOF;
   clearReadHistory(bus);
@@ -5053,6 +5166,7 @@ void test_accumulator_overflow_survives_raw_reads_in_either_order() {
       FakeBus bus;
       INA228::INA228 dev;
       beginAccumulatorEpoch(dev, bus);
+      confirmContinuous(dev, bus);
       bus.diagAlrt = cmd::DIAG_MEMSTAT | observed;
       const uint32_t successes = dev.totalSuccess();
       const uint32_t reads = bus.readCalls;
@@ -5073,6 +5187,8 @@ void test_accumulator_overflow_is_independent_of_acknowledgement_and_history() {
   FakeBus bus;
   INA228::INA228 dev;
   beginAccumulatorEpoch(dev, bus);
+  confirmContinuous(dev, bus);
+  TEST_ASSERT_TRUE(dev.acknowledgeDiagnosticEvents(cmd::DIAG_CNVRF).ok());
   RawSample raw{};
   bus.diagAlrt |= cmd::DIAG_ENERGYOF;
   TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
@@ -5118,6 +5234,7 @@ void test_accumulator_overflow_captured_during_configuration_verification() {
   FakeBus bus;
   INA228::INA228 dev;
   beginAccumulatorEpoch(dev, bus);
+  confirmContinuous(dev, bus);
   bus.diagAlrt |= cmd::DIAG_ENERGYOF;
   uint32_t id = 0;
   TEST_ASSERT_TRUE(dev.startVerifyConfiguration(1, id).ok());
@@ -5150,6 +5267,7 @@ void test_accumulator_overflow_survives_destructive_transfer_failure() {
   FakeBus bus;
   INA228::INA228 dev;
   beginAccumulatorEpoch(dev, bus);
+  confirmContinuous(dev, bus);
   bus.diagAlrt |= cmd::DIAG_ENERGYOF;
   bus.consumeThenFailReadReg = cmd::REG_ENERGY;
   bus.consumeThenFailReadMatch = bus.readMatchCount[cmd::REG_ENERGY] + 1;
@@ -6038,10 +6156,1293 @@ void test_invalidate_preserves_dirty_evidence_and_bind_clears_advisories() {
 // Regression: uncalibrated ADC range change keeps the plan coherent
 // ===========================================================================
 
+// SLYS021A Tables 7-9 through 7-11 and Equations 2-5.
+static Config makeScaleConfig(FakeBus& bus) {
+  bus.clearDiagOnRead = true;
+  Config cfg = makeConfig(bus);
+  cfg.shuntResistanceOhm = 0.010f;
+  cfg.maxExpectedCurrentA = 2.0f;
+  return cfg;
+}
+
+static void checkStalePowerAndSamples(INA228::INA228& dev) {
+  float power = -1.0f;
+  TEST_ASSERT_TRUE(dev.readPower(power).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, power);
+  IntegerSample integer{};
+  integer.powerMilliwatts = 17;
+  TEST_ASSERT_TRUE(dev.readIntegerSample(integer).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_UINT32(17, integer.powerMilliwatts);
+  Measurement measurement{};
+  measurement.currentA = 19.0f;
+  TEST_ASSERT_TRUE(dev.readMeasurement(measurement).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(19.0f, measurement.currentA);
+}
+
+static void confirmTrigger(INA228::INA228& dev, FakeBus& bus, Mode mode) {
+  TEST_ASSERT_TRUE(dev.triggerConversion(mode).inProgress());
+  bus.nowMs += 4;
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  bool ready = false;
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+  TEST_ASSERT_TRUE(ready);
+}
+
+// SLYS021A Tables 7-9 to 7-13 and Equations 2-5. At 10 mV on 10 mOhm
+// and 1 V on the bus, SHUNT_CAL=500 gives 262144 current and 81920 power counts.
+static void loadWideConversion(FakeBus& bus) {
+  bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+  bus.reg24[cmd::REG_VBUS] = 0x014000U;
+  bus.reg16[cmd::REG_DIETEMP] = 0x0C80;
+  bus.reg24[cmd::REG_CURRENT] = 0x400000U;
+  bus.reg24[cmd::REG_POWER] = 81920U;
+}
+
+template <typename Output, typename Check>
+static void checkOfflineScaledRead(Status (INA228::INA228::*read)(Output&),
+                                   Output sentinel, Check checkValue) {
+  for (HealthPolicy policy : {HealthPolicy::LATCH_OFFLINE, HealthPolicy::PASSIVE}) {
+    for (Mode mode : {Mode::SHUTDOWN, Mode::TRIG_BUS, Mode::CONT_BUS, Mode::CONT_ALL}) {
+      if (policy == HealthPolicy::PASSIVE && mode != Mode::SHUTDOWN) continue;
+      FakeBus bus;
+      INA228::INA228 dev;
+      Config cfg = makeScaleConfig(bus);
+      cfg.healthPolicy = policy;
+      cfg.offlineThreshold = 1;
+      cfg.mode = mode == Mode::TRIG_BUS ? Mode::SHUTDOWN : mode;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      // An idle bus-only one-shot leaves every shunt-dependent scale stale.
+      if (mode == Mode::TRIG_BUS) confirmTrigger(dev, bus, mode);
+      bus.readErrorRemaining = 1;
+      float voltage = 0;
+      TEST_ASSERT_TRUE(dev.readBusVoltage(voltage).is(Err::I2C_ERROR));
+      const uint32_t before = bus.readCalls + bus.writeCalls;
+      Output out = sentinel;
+      unsigned char saved[sizeof(out)];
+      std::memcpy(saved, &out, sizeof(out));
+      const Status st = (dev.*read)(out);
+      if (policy == HealthPolicy::LATCH_OFFLINE) {
+        TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+        TEST_ASSERT_TRUE(st.is(Err::BUSY));
+        TEST_ASSERT_EQUAL_STRING("Driver is offline; call recover()", st.msg);
+      } else {
+        TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+        TEST_ASSERT_TRUE(st.is(Err::MEASUREMENT_NOT_READY));
+      }
+      TEST_ASSERT_EQUAL_UINT32(before, bus.readCalls + bus.writeCalls);
+      TEST_ASSERT_EQUAL_MEMORY(saved, &out, sizeof(out));
+
+      TEST_ASSERT_TRUE(dev.recover().ok());
+      TEST_ASSERT_TRUE((dev.*read)(out).is(Err::MEASUREMENT_NOT_READY));
+      TEST_ASSERT_EQUAL_MEMORY(saved, &out, sizeof(out));
+      loadWideConversion(bus);
+      if (mode == Mode::CONT_ALL) confirmContinuous(dev, bus);
+      else confirmTrigger(dev, bus, Mode::TRIG_ALL);
+      TEST_ASSERT_TRUE((dev.*read)(out).ok());
+      checkValue(out);
+    }
+  }
+}
+
+void test_offline_precedes_stale_shunt_voltage() {
+  checkOfflineScaledRead(&INA228::INA228::readShuntVoltage, -1.0f,
+                         [](float v) { TEST_ASSERT_EQUAL_FLOAT(0.010f, v); });
+}
+
+void test_offline_precedes_stale_current() {
+  checkOfflineScaledRead(&INA228::INA228::readCurrent, -1.0f,
+                         [](float v) { TEST_ASSERT_EQUAL_FLOAT(1.0f, v); });
+}
+
+void test_offline_precedes_stale_power() {
+  checkOfflineScaledRead(&INA228::INA228::readPower, -1.0f,
+                         [](float v) { TEST_ASSERT_EQUAL_FLOAT(1.0f, v); });
+}
+
+void test_offline_precedes_stale_measurement() {
+  checkOfflineScaledRead(&INA228::INA228::readMeasurement, Measurement{1, 2, 3, 4, 5},
+                         [](const Measurement& m) {
+    TEST_ASSERT_EQUAL_FLOAT(0.010f, m.shuntVoltageV);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, m.currentA);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, m.powerW);
+  });
+}
+
+void test_offline_precedes_stale_integer_sample() {
+  checkOfflineScaledRead(&INA228::INA228::readIntegerSample, IntegerSample{1, 2, 3, 4, 5},
+                         [](const IntegerSample& m) {
+    TEST_ASSERT_EQUAL_INT32(10000, m.shuntMicrovolts);
+    TEST_ASSERT_EQUAL_INT32(1000, m.currentMilliamps);
+    TEST_ASSERT_EQUAL_UINT32(1000, m.powerMilliwatts);
+  });
+}
+
+// SLYS021A 7.4.2 and Tables 7-5 to 7-7. The same inputs with reset SHUNT_CAL.
+static void loadDefaultConversion(FakeBus& bus) {
+  bus.reg16[cmd::REG_CONFIG] = 0;
+  bus.reg16[cmd::REG_ADC_CONFIG] = 0xFB68;
+  bus.reg16[cmd::REG_SHUNT_CAL] = 0x1000;
+  loadWideConversion(bus);
+  bus.reg24[cmd::REG_CURRENT] = 0x07D000U;
+  bus.reg24[cmd::REG_POWER] = 10000U;
+  bus.diagAlrt = cmd::DIAG_MEMSTAT | cmd::DIAG_CNVRF;
+}
+
+static void checkReplayPending(INA228::INA228& dev, FakeBus& bus, bool zero = false) {
+  clearTransferHistory(bus);
+  float value = -1.0f;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  TEST_ASSERT_TRUE(dev.readPower(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  IntegerSample integer{1, 2, 3, 4, 5, true, 6};
+  Measurement measurement{1, 2, 3, 4, 5, 6, 7, true, true, true, true, true, true, 8};
+  unsigned char savedInteger[sizeof(integer)];
+  unsigned char savedMeasurement[sizeof(measurement)];
+  std::memcpy(savedInteger, &integer, sizeof(integer));
+  TEST_ASSERT_TRUE(dev.readIntegerSample(integer).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_MEMORY(savedInteger, &integer, sizeof(integer));
+  std::memcpy(savedMeasurement, &measurement, sizeof(measurement));
+  TEST_ASSERT_TRUE(dev.readMeasurement(measurement).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_MEMORY(savedMeasurement, &measurement, sizeof(measurement));
+  for (size_t i = 0; i < bus.transferHistoryCount; ++i) {
+    TEST_ASSERT_TRUE(bus.transferHistory[i].kind == TransferKind::WRITE_READ);
+    TEST_ASSERT_EQUAL_UINT8(cmd::REG_DIAG_ALRT, bus.transferHistory[i].reg);
+  }
+  TEST_ASSERT_TRUE(dev.readBusVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(zero ? 0.0f : 1.0f, value);
+  TEST_ASSERT_TRUE(dev.readTemperature(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(zero ? 0.0f : 25.0f, value);
+}
+
+static void checkReplayConversion(INA228::INA228& dev, FakeBus& bus, const Config& cfg) {
+  const bool narrow = cfg.adcRange == AdcRange::MV_40_96;
+  const bool doubledLsb = cfg.maxExpectedCurrentA == 4.0f;
+  TEST_ASSERT_EQUAL_UINT16(narrow ? 2000 : doubledLsb ? 1000 : 500,
+                           bus.reg16[cmd::REG_SHUNT_CAL]);
+  loadWideConversion(bus);
+  if (narrow) bus.reg24[cmd::REG_VSHUNT] = 0x1F4000U;
+  if (doubledLsb) {
+    bus.reg24[cmd::REG_CURRENT] = 0x200000U;
+    bus.reg24[cmd::REG_POWER] = 40960U;
+  }
+  confirmTrigger(dev, bus, Mode::TRIG_ALL);
+  float value = 0;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.010f, value);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, value);
+  TEST_ASSERT_TRUE(dev.readPower(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, value);
+  IntegerSample integer{};
+  TEST_ASSERT_TRUE(dev.readIntegerSample(integer).ok());
+  TEST_ASSERT_EQUAL_INT32(10000, integer.shuntMicrovolts);
+  TEST_ASSERT_EQUAL_INT32(1000, integer.currentMilliamps);
+  TEST_ASSERT_EQUAL_UINT32(1000, integer.powerMilliwatts);
+  Measurement measurement{};
+  TEST_ASSERT_TRUE(dev.readMeasurement(measurement).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.010f, measurement.shuntVoltageV);
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, measurement.currentA);
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, measurement.powerW);
+}
+
+void test_shutdown_replay_rejects_retained_counts_across_sessions() {
+  enum class Session { BEGIN, BIND, SECOND_DRIVER };
+  enum class Scale { NARROW, CALIBRATION, UNCHANGED };
+  for (Session session : {Session::BEGIN, Session::BIND, Session::SECOND_DRIVER}) {
+    for (Scale scale : {Scale::NARROW, Scale::CALIBRATION, Scale::UNCHANGED}) {
+      FakeBus bus;
+      INA228::INA228 first, second;
+      Config cfg = makeScaleConfig(bus);
+      cfg.mode = Mode::SHUTDOWN;
+      TEST_ASSERT_TRUE(first.begin(cfg).ok());
+      checkReplayConversion(first, bus, cfg);
+      TEST_ASSERT_TRUE(first.setMode(Mode::SHUTDOWN).ok());
+      if (scale == Scale::NARROW) cfg.adcRange = AdcRange::MV_40_96;
+      if (scale == Scale::CALIBRATION) cfg.maxExpectedCurrentA = 4.0f;
+      INA228::INA228& dev = session == Session::SECOND_DRIVER ? second : first;
+      clearTransferHistory(bus);
+      if (session == Session::BIND) {
+        TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+        initializeCooperativeDevice(dev, bus);
+      } else {
+        first.end();
+        TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      }
+      TEST_ASSERT_EQUAL_UINT32(14, bus.transferHistoryCount);
+      TEST_ASSERT_EQUAL_HEX32(0x07D000U, bus.reg24[cmd::REG_VSHUNT]);
+      checkReplayPending(dev, bus);
+      checkReplayConversion(dev, bus, cfg);
+    }
+  }
+}
+
+void test_power_on_and_recovery_reject_default_counts() {
+  enum class Start { ZERO, DEFAULT_CONVERSION, LOST_CONFIG, RAW_RESET };
+  for (Start start : {Start::ZERO, Start::DEFAULT_CONVERSION, Start::LOST_CONFIG,
+                      Start::RAW_RESET}) {
+    FakeBus bus;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    cfg.mode = Mode::SHUTDOWN;
+    cfg.adcRange = AdcRange::MV_40_96;
+    if (start == Start::ZERO || start == Start::DEFAULT_CONVERSION) {
+      bus.reg16[cmd::REG_ADC_CONFIG] = 0xFB68;
+      bus.reg16[cmd::REG_SHUNT_CAL] = 0x1000;
+      if (start == Start::DEFAULT_CONVERSION) loadDefaultConversion(bus);
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    } else {
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      checkReplayConversion(dev, bus, cfg);
+      TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+      if (start == Start::RAW_RESET) {
+        TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_CONFIG, 0x8000).ok());
+        TEST_ASSERT_EQUAL_HEX16(0xFB68, bus.reg16[cmd::REG_ADC_CONFIG]);
+      }
+      bus.nowMs += 10;
+      loadDefaultConversion(bus);
+      clearTransferHistory(bus);
+      TEST_ASSERT_TRUE(dev.recover().ok());
+    }
+    TEST_ASSERT_EQUAL_UINT32(14, bus.transferHistoryCount);
+    checkReplayPending(dev, bus, start == Start::ZERO);
+    checkReplayConversion(dev, bus, cfg);
+  }
+}
+
+void test_each_continuous_read_confirms_first_conversion_without_polling() {
+  for (bool clock : {false, true}) {
+    auto check = [clock](auto read, auto& out, auto checkValue) {
+      FakeBus bus;
+      INA228::INA228 dev;
+      Config cfg = makeScaleConfig(bus);
+      cfg.adcRange = AdcRange::MV_40_96;
+      if (!clock) cfg.nowMs = nullptr;
+      for (bool recover : {false, true}) {
+        out = {};
+        loadDefaultConversion(bus);
+        TEST_ASSERT_TRUE((recover ? dev.recover() : dev.begin(cfg)).ok());
+        clearReadHistory(bus);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+          ++bus.nowMs;
+          TEST_ASSERT_TRUE((dev.*read)(out).is(Err::MEASUREMENT_NOT_READY));
+        }
+        TEST_ASSERT_EQUAL_UINT32(3, bus.readHistoryCount);
+        TEST_ASSERT_EQUAL_UINT8(3, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+        ++bus.nowMs;
+        loadWideConversion(bus);
+        bus.reg24[cmd::REG_VSHUNT] = 0x1F4000U;
+        bus.diagAlrt |= cmd::DIAG_CNVRF;
+        TEST_ASSERT_TRUE((dev.*read)(out).ok());
+        checkValue(out);
+        TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+      }
+    };
+    float value = 0;
+    check(&INA228::INA228::readCurrent, value, [](float v) { TEST_ASSERT_EQUAL_FLOAT(1.0f, v); });
+    check(&INA228::INA228::readShuntVoltage, value, [](float v) { TEST_ASSERT_EQUAL_FLOAT(0.010f, v); });
+    check(&INA228::INA228::readPower, value, [](float v) { TEST_ASSERT_EQUAL_FLOAT(1.0f, v); });
+    Measurement measurement{};
+    check(&INA228::INA228::readMeasurement, measurement, [](const Measurement& m) {
+      TEST_ASSERT_EQUAL_FLOAT(0.010f, m.shuntVoltageV);
+      TEST_ASSERT_EQUAL_FLOAT(1.0f, m.currentA);
+      TEST_ASSERT_EQUAL_FLOAT(1.0f, m.powerW);
+    });
+    IntegerSample integer{};
+    check(&INA228::INA228::readIntegerSample, integer, [](const IntegerSample& m) {
+      TEST_ASSERT_EQUAL_INT32(10000, m.shuntMicrovolts);
+      TEST_ASSERT_EQUAL_INT32(1000, m.currentMilliamps);
+      TEST_ASSERT_EQUAL_UINT32(1000, m.powerMilliwatts);
+    });
+  }
+}
+
+// SLYS021A 7.3.4. Shutdown writes do not clear a pending conversion flag.
+void test_pre_shutdown_cnvrf_cannot_confirm_replay() {
+  for (Mode mode : {Mode::CONT_ALL, Mode::SHUTDOWN}) {
+    for (bool arrivesAgain : {false, true}) {
+      FakeBus bus;
+      INA228::INA228 dev;
+      Config cfg = makeScaleConfig(bus);
+      cfg.mode = mode;
+      cfg.adcRange = AdcRange::MV_40_96;
+      loadDefaultConversion(bus);
+      TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+      uint32_t id = 0;
+      TEST_ASSERT_TRUE(dev.startInitialize(1, id).ok());
+      TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 3).inProgress());
+      TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+      if (arrivesAgain) bus.diagAlrt |= cmd::DIAG_CNVRF;
+      TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 1).inProgress());
+      TEST_ASSERT_EQUAL(arrivesAgain, (bus.diagAlrt & cmd::DIAG_CNVRF) != 0);
+      TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+      JobResult result{};
+      TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+      TEST_ASSERT_EQUAL_UINT16(14, result.job.transfersCompleted);
+      TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+      checkReplayPending(dev, bus);
+      checkReplayConversion(dev, bus, cfg);
+    }
+  }
+}
+
+void test_interrupted_replay_requires_conversion_after_recovery() {
+  const uint8_t writes[] = {cmd::REG_ADC_CONFIG, cmd::REG_CONFIG, cmd::REG_DIAG_ALRT,
+                            cmd::REG_SHUNT_TEMPCO, cmd::REG_SHUNT_CAL, cmd::REG_ADC_CONFIG};
+  for (unsigned index = 0; index <= 6; ++index) {
+    FakeBus bus;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    cfg.mode = Mode::SHUTDOWN;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    checkReplayConversion(dev, bus, cfg);
+    TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+    resetWriteTracking(bus);
+    if (index < 6) {
+      queueNthWriteFailure(bus, writes[index], index == 5 ? 2 : 1);
+      TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_ERROR));
+      TEST_ASSERT_EQUAL_UINT32(index + 1, bus.writeAttemptCount);
+    } else {
+      uint32_t id = 0;
+      TEST_ASSERT_TRUE(dev.startReinitialize(1, id).ok());
+      TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 6).inProgress());
+      TEST_ASSERT_EQUAL_UINT32(3, bus.writeAttemptCount);
+      TEST_ASSERT_TRUE(dev.cancelJob().is(Err::CANCELLED));
+      JobResult result{};
+      TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+      TEST_ASSERT_TRUE(result.job.state == JobState::CANCELLED);
+    }
+    TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    checkReplayPending(dev, bus);
+    checkReplayConversion(dev, bus, cfg);
+  }
+}
+
+void test_first_sample_stays_stale_and_shunt_trigger_leaves_power_pending() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeScaleConfig(bus);
+  cfg.mode = Mode::SHUTDOWN;
+  cfg.adcRange = AdcRange::MV_40_96;
+  loadWideConversion(bus);
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  RawSample held{};
+  TEST_ASSERT_TRUE(dev.readRawSample(held).ok());
+  TEST_ASSERT_TRUE(held.scaleStale);
+  TEST_ASSERT_EQUAL_INT32(32000, held.vshunt);
+  bus.reg24[cmd::REG_VSHUNT] = 0x1F4000U;
+  confirmTrigger(dev, bus, Mode::TRIG_SHUNT);
+  float value = 0;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.010f, value);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, value);
+  checkStalePowerAndSamples(dev);
+  checkReplayConversion(dev, bus, cfg);
+  IntegerSample out{};
+  out.shuntMicrovolts = -1;
+  TEST_ASSERT_TRUE(dev.convertRawSample(held, out).is(Err::STALE_RESULT));
+  TEST_ASSERT_EQUAL_INT32(-1, out.shuntMicrovolts);
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(2, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(dev.readIntegerSample(out).ok());
+  TEST_ASSERT_EQUAL_INT32(10000, out.shuntMicrovolts);
+}
+
+// SLYS021A Table 7-9. 32000 counts represent 10 mV only in the wide range.
+void test_saved_scalar_and_job_samples_expire_across_sessions() {
+  for (bool endFirst : {false, true}) {
+    for (bool calibrationOnly : {false, true}) {
+      FakeBus bus;
+      bus.autoClearAccumulatorReset = true;
+      INA228::INA228 dev;
+      Config cfg = makeScaleConfig(bus);
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      confirmContinuous(dev, bus);
+      bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+      bus.reg24[cmd::REG_CURRENT] = 0x400000U;
+      RawSample scalar{};
+      TEST_ASSERT_TRUE(dev.readRawSample(scalar).ok());
+      IntegerSample out{};
+      TEST_ASSERT_TRUE(dev.convertRawSample(scalar, out).ok());
+      TEST_ASSERT_EQUAL_INT32(10000, out.shuntMicrovolts);
+      TEST_ASSERT_EQUAL_INT32(1000, out.currentMilliamps);
+
+      uint32_t id = 0;
+      TEST_ASSERT_TRUE(dev.startInstantaneousSample(1, id).ok());
+      TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 3).inProgress());
+      bus.nowMs += 4;
+      bus.diagAlrt |= cmd::DIAG_CNVRF;
+      TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+      JobResult result{};
+      TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+      TEST_ASSERT_TRUE(result.hasInstantaneousSample);
+      TEST_ASSERT_EQUAL_INT32(10000, result.instantaneousSample.values.shuntMicrovolts);
+      const RawSample& job = result.instantaneousSample.raw;
+      const RawSample* saved[] = {&scalar, &job};
+      TEST_ASSERT_EQUAL_UINT32(1, scalar.configurationGeneration);
+      TEST_ASSERT_EQUAL_UINT32(1, job.configurationGeneration);
+
+      if (calibrationOnly) {
+        cfg.maxExpectedCurrentA = 1.0f;
+      } else {
+        cfg.adcRange = AdcRange::MV_40_96;
+        TEST_ASSERT_TRUE(dev.setAdcRange(cfg.adcRange).ok());
+        bus.reg24[cmd::REG_VSHUNT] = 0x1F4000U;
+        bus.nowMs += 4;
+        bus.diagAlrt |= cmd::DIAG_CNVRF;
+        bool ready = false;
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_TRUE(ready);
+        TEST_ASSERT_TRUE(dev.readIntegerSample(out).ok());
+        TEST_ASSERT_EQUAL_INT32(10000, out.shuntMicrovolts);
+      }
+      TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+      if (endFirst) dev.end();
+      else TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+      out.shuntMicrovolts = -1;
+      for (const RawSample* held : saved) {
+        TEST_ASSERT_TRUE(dev.convertRawSample(*held, out).is(Err::NOT_INITIALIZED));
+        TEST_ASSERT_EQUAL_INT32(-1, out.shuntMicrovolts);
+      }
+      if (endFirst) {
+        TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      } else {
+        (void)initializeCooperativeDevice(dev, bus);
+      }
+      confirmContinuous(dev, bus);
+      for (const RawSample* held : saved) {
+        TEST_ASSERT_TRUE(dev.convertRawSample(*held, out).is(Err::STALE_RESULT));
+        TEST_ASSERT_EQUAL_INT32(-1, out.shuntMicrovolts);
+      }
+      JobSnapshot snapshot{};
+      TEST_ASSERT_TRUE(dev.getJobState(snapshot).ok());
+      TEST_ASSERT_EQUAL_UINT32(calibrationOnly ? 1 : 2, snapshot.startConfigurationGeneration);
+      TEST_ASSERT_EQUAL_UINT32(calibrationOnly ? 2 : 3, snapshot.configurationGeneration);
+      double total = 0;
+      TEST_ASSERT_TRUE(dev.readEnergy(total).is(Err::ACCUMULATION_INVALID));
+      TEST_ASSERT_TRUE(dev.readCharge(total).is(Err::ACCUMULATION_INVALID));
+      bus.reg24[cmd::REG_VSHUNT] = calibrationOnly ? 0x03E800U : 0x1F4000U;
+      bus.nowMs += 4;
+      bus.diagAlrt |= cmd::DIAG_CNVRF;
+      RawSample fresh{};
+      TEST_ASSERT_TRUE(dev.readRawSample(fresh).ok());
+      TEST_ASSERT_TRUE(dev.convertRawSample(fresh, out).ok());
+      TEST_ASSERT_EQUAL_INT32(calibrationOnly ? 5000 : 10000, out.shuntMicrovolts);
+      TEST_ASSERT_EQUAL_INT32(calibrationOnly ? 500 : 1000, out.currentMilliamps);
+    }
+  }
+}
+
+static void captureValidSample(INA228::INA228& dev, FakeBus& bus, RawSample& held) {
+  TEST_ASSERT_TRUE(dev.begin(makeScaleConfig(bus)).ok());
+  loadWideConversion(bus);
+  confirmContinuous(dev, bus);
+  TEST_ASSERT_TRUE(dev.readRawSample(held).ok());
+  TEST_ASSERT_FALSE(held.scaleStale);
+  TEST_ASSERT_NOT_EQUAL(0, held.configurationGeneration);
+  IntegerSample out{};
+  TEST_ASSERT_TRUE(dev.convertRawSample(held, out).ok());
+  TEST_ASSERT_EQUAL_INT32(10000, out.shuntMicrovolts);
+  TEST_ASSERT_EQUAL_UINT32(1000, out.busMillivolts);
+  TEST_ASSERT_EQUAL_INT32(1000, out.currentMilliamps);
+  TEST_ASSERT_EQUAL_UINT32(1000, out.powerMilliwatts);
+}
+
+static void checkExpiredSample(INA228::INA228& dev, FakeBus& bus, const RawSample& held,
+                               bool doubledLsb) {
+  // Replacement counts for 5 mV on 10 mOhm and a 2 V bus.
+  bus.reg24[cmd::REG_VSHUNT] = 0x03E800U;
+  bus.reg24[cmd::REG_VBUS] = 0x028000U;
+  bus.reg24[cmd::REG_CURRENT] = doubledLsb ? 0x100000U : 0x200000U;
+  bus.reg24[cmd::REG_POWER] = doubledLsb ? 40960U : 81920U;
+  confirmContinuous(dev, bus);
+  IntegerSample out{1, 2, 3, 4, 5, true, 6};
+  unsigned char saved[sizeof(out)];
+  std::memcpy(saved, &out, sizeof(out));
+  TEST_ASSERT_TRUE(dev.convertRawSample(held, out).is(Err::STALE_RESULT));
+  TEST_ASSERT_EQUAL_MEMORY(saved, &out, sizeof(out));
+  RawSample fresh{};
+  TEST_ASSERT_TRUE(dev.readRawSample(fresh).ok());
+  TEST_ASSERT_FALSE(fresh.scaleStale);
+  TEST_ASSERT_EQUAL_UINT32(held.configurationGeneration + 1, fresh.configurationGeneration);
+  TEST_ASSERT_TRUE(dev.convertRawSample(fresh, out).ok());
+  TEST_ASSERT_EQUAL_INT32(5000, out.shuntMicrovolts);
+  TEST_ASSERT_EQUAL_UINT32(2000, out.busMillivolts);
+  TEST_ASSERT_EQUAL_INT32(500, out.currentMilliamps);
+  TEST_ASSERT_EQUAL_UINT32(1000, out.powerMilliwatts);
+}
+
+void test_saved_sample_expires_on_changed_calibration() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  RawSample held{};
+  captureValidSample(dev, bus, held);
+  TEST_ASSERT_TRUE(dev.setCalibration(0.010f, 4.0f).ok());
+  checkExpiredSample(dev, bus, held, true);
+}
+
+void test_saved_sample_expires_on_software_reset() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  RawSample held{};
+  captureValidSample(dev, bus, held);
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startReset(1, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(result.job.status.ok());
+  checkExpiredSample(dev, bus, held, false);
+}
+
+void test_saved_sample_expires_on_recovery() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  RawSample held{};
+  captureValidSample(dev, bus, held);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  checkExpiredSample(dev, bus, held, false);
+}
+
+// SLYS021A sections 7.3.4 and 7.4.2, Tables 7-5 through 7-7.
+static void checkResetWithDefaultConversion(Mode mode, bool narrow, bool failWrite) {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeScaleConfig(bus);
+  if (narrow) cfg.adcRange = AdcRange::MV_40_96;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmTrigger(dev, bus, Mode::TRIG_ALL);
+  TEST_ASSERT_TRUE(dev.setMode(mode).ok());
+  IntegerSample integer{};
+  TEST_ASSERT_TRUE(dev.readIntegerSample(integer).ok());
+
+  resetWriteTracking(bus);
+  if (failWrite) {
+    bus.applyThenFailWriteReg = cmd::REG_CONFIG;
+    bus.applyThenFailWriteMatch = 1;
+    bus.writeError = Status::Error(Err::I2C_TIMEOUT, "reset timeout");
+  }
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startReset(2, id).ok());
+  const Status written = dev.pollJob(bus.nowMs, 1);
+  TEST_ASSERT_TRUE(failWrite ? written.is(Err::I2C_TIMEOUT) : written.inProgress());
+  TEST_ASSERT_EQUAL_HEX16(0x8000, bus.lastWrite16);
+  TEST_ASSERT_EQUAL_HEX16(0xFB68, bus.reg16[cmd::REG_ADC_CONFIG]);
+  TEST_ASSERT_EQUAL_HEX16(0x1000, bus.reg16[cmd::REG_SHUNT_CAL]);
+  // The default continuous conversion can finish before the owner resumes.
+  bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+  bus.reg24[cmd::REG_CURRENT] = 0x400000U;
+  bus.reg24[cmd::REG_POWER] = 81920U;
+  bus.reg24[cmd::REG_VBUS] = 0x014000U;
+  bus.reg16[cmd::REG_DIETEMP] = 0x0C80;
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  bus.nowMs += 10;
+  if (!failWrite) TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  if (failWrite) {
+    TEST_ASSERT_TRUE(result.job.effect == JobEffect::INDETERMINATE);
+    TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+  }
+  TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+  TEST_ASSERT_EQUAL_UINT16(narrow ? 2000 : 500, bus.reg16[cmd::REG_SHUNT_CAL]);
+  float value = -1.0f;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  checkStalePowerAndSamples(dev);
+  TEST_ASSERT_TRUE(dev.readBusVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, value);
+  TEST_ASSERT_TRUE(dev.readTemperature(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(25.0f, value);
+
+  bus.reg24[cmd::REG_VSHUNT] = narrow ? 0x0FA000U : 0x03E800U;
+  bus.reg24[cmd::REG_CURRENT] = 0x200000U;
+  if (mode != Mode::CONT_SHUNT) bus.reg24[cmd::REG_POWER] = 40960U;
+  if (mode == Mode::SHUTDOWN) {
+    confirmTrigger(dev, bus, Mode::TRIG_ALL);
+  } else {
+    bool ready = true;
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+    TEST_ASSERT_FALSE(ready);
+    bus.nowMs += 4;
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+    TEST_ASSERT_TRUE(ready);
+  }
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.005f, value);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, value);
+  if (mode == Mode::CONT_SHUNT) {
+    checkStalePowerAndSamples(dev);
+    bus.reg24[cmd::REG_POWER] = 40960U;
+    confirmTrigger(dev, bus, Mode::TRIG_ALL);
+  }
+  TEST_ASSERT_TRUE(dev.readPower(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, value);
+  TEST_ASSERT_TRUE(dev.readIntegerSample(integer).ok());
+  TEST_ASSERT_EQUAL_INT32(5000, integer.shuntMicrovolts);
+  TEST_ASSERT_EQUAL_INT32(500, integer.currentMilliamps);
+  TEST_ASSERT_EQUAL_UINT32(500, integer.powerMilliwatts);
+  Measurement measurement{};
+  TEST_ASSERT_TRUE(dev.readMeasurement(measurement).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.005f, measurement.shuntVoltageV);
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, measurement.currentA);
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, measurement.powerW);
+}
+
+void test_reset_requires_new_counts_after_replay() {
+  for (bool narrow : {true, false}) {
+    for (Mode mode : {Mode::SHUTDOWN, Mode::CONT_ALL, Mode::CONT_SHUNT}) {
+      checkResetWithDefaultConversion(mode, narrow, false);
+    }
+  }
+}
+
+void test_applied_reset_timeout_requires_new_counts_after_recovery() {
+  checkResetWithDefaultConversion(Mode::SHUTDOWN, true, true);
+}
+
+void test_range_change_requires_each_channel_to_be_replaced() {
+  for (bool narrow : {true, false}) {
+    FakeBus bus;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    cfg.adcRange = narrow ? AdcRange::MV_163_84 : AdcRange::MV_40_96;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    confirmContinuous(dev, bus);
+    bus.reg24[cmd::REG_VSHUNT] = narrow ? 0x07D000U : 0xF83000U;
+    bus.reg24[cmd::REG_VBUS] = 0x014000U;
+    bus.reg16[cmd::REG_DIETEMP] = 0x0C80;
+    float value = 0;
+    TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+    TEST_ASSERT_EQUAL_FLOAT(narrow ? 0.010f : -0.0025f, value);
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+    resetWriteTracking(bus);
+    TEST_ASSERT_TRUE(dev.setAdcRange(narrow ? AdcRange::MV_40_96 : AdcRange::MV_163_84).ok());
+    TEST_ASSERT_EQUAL_UINT8(0, bus.writeMatchCount[cmd::REG_ADC_CONFIG]);
+    TEST_ASSERT_BITS_HIGH(cmd::DIAG_CNVRF, bus.diagAlrt);
+
+    for (bool busOnly : {false, true}) {
+      if (busOnly) confirmTrigger(dev, bus, Mode::TRIG_BUS);
+      value = -9.0f;
+      TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+      TEST_ASSERT_EQUAL_FLOAT(-9.0f, value);
+      TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+      TEST_ASSERT_EQUAL_FLOAT(-9.0f, value);
+      checkStalePowerAndSamples(dev);
+      TEST_ASSERT_TRUE(dev.readBusVoltage(value).ok());
+      TEST_ASSERT_EQUAL_FLOAT(1.0f, value);
+      TEST_ASSERT_TRUE(dev.readTemperature(value).ok());
+      TEST_ASSERT_EQUAL_FLOAT(25.0f, value);
+      RawSample raw{};
+      TEST_ASSERT_TRUE(dev.readRawSample(raw).ok());
+      TEST_ASSERT_EQUAL_INT32(narrow ? 32000 : -32000, raw.vshunt);
+    }
+
+    bus.reg24[cmd::REG_VSHUNT] = narrow ? 0x0FA000U : 0xFC1800U;
+    bus.reg24[cmd::REG_CURRENT] = narrow ? 0x200000U : 0xE00000U;
+    confirmTrigger(dev, bus, Mode::TRIG_SHUNT);
+    TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+    TEST_ASSERT_EQUAL_FLOAT(narrow ? 0.005f : -0.005f, value);
+    TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+    TEST_ASSERT_EQUAL_FLOAT(narrow ? 0.5f : -0.5f, value);
+    checkStalePowerAndSamples(dev);
+
+    bus.reg24[cmd::REG_POWER] = 40960U;
+    confirmTrigger(dev, bus, Mode::TRIG_ALL);
+    TEST_ASSERT_TRUE(dev.readPower(value).ok());
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, value);
+    IntegerSample integer{};
+    TEST_ASSERT_TRUE(dev.readIntegerSample(integer).ok());
+    TEST_ASSERT_EQUAL_INT32(narrow ? 5000 : -5000, integer.shuntMicrovolts);
+    TEST_ASSERT_EQUAL_UINT32(500, integer.powerMilliwatts);
+    Measurement measurement{};
+    TEST_ASSERT_TRUE(dev.readMeasurement(measurement).ok());
+    TEST_ASSERT_EQUAL_FLOAT(narrow ? 0.5f : -0.5f, measurement.currentA);
+  }
+}
+
+void test_legacy_calibration_rejects_retained_current_and_power() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeScaleConfig(bus);
+  cfg.shuntResistanceOhm = 0.0162f;
+  cfg.maxExpectedCurrentA = 10.0f;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  confirmContinuous(dev, bus);
+  TEST_ASSERT_EQUAL_UINT16(4050, bus.reg16[cmd::REG_SHUNT_CAL]);
+  bus.reg24[cmd::REG_CURRENT] = 0x200000U;
+  bus.reg24[cmd::REG_VSHUNT] = 0x1FA400U;
+  float value = 0;
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(2.5f, value);
+  TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+  resetWriteTracking(bus);
+  TEST_ASSERT_TRUE(dev.setCalibration(0.0162f, 5.0f).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, bus.writeAttemptCount);
+  TEST_ASSERT_EQUAL_UINT16(2025, bus.reg16[cmd::REG_SHUNT_CAL]);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(2.5f, value);
+  checkStalePowerAndSamples(dev);
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.0405f, value);
+  bus.reg24[cmd::REG_CURRENT] = 0x400000U;
+  bus.reg24[cmd::REG_POWER] = 81920U;
+  confirmTrigger(dev, bus, Mode::TRIG_ALL);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(2.5f, value);
+  TEST_ASSERT_TRUE(dev.setMode(Mode::CONT_ALL).ok());
+  RawSample held{};
+  TEST_ASSERT_TRUE(dev.readRawSample(held).ok());
+  resetWriteTracking(bus);
+  TEST_ASSERT_TRUE(dev.setCalibration(0.0162f, 5.0f).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, bus.writeAttemptCount);
+  IntegerSample converted{};
+  TEST_ASSERT_TRUE(dev.convertRawSample(held, converted).ok());
+  TEST_ASSERT_EQUAL_INT32(2500, converted.currentMilliamps);
+  TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(2.5f, value);
+  TEST_ASSERT_TRUE(dev.readPower(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(2.5f, value);
+}
+
+void test_continuous_range_restart_and_freshness_without_clock() {
+  for (bool viaPoll : {true, false}) {
+    FakeBus bus;
+    bus.autoClearAccumulatorReset = true;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    cfg.nowMs = nullptr;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    confirmContinuous(dev, bus);
+    const uint16_t adc = bus.reg16[cmd::REG_ADC_CONFIG];
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    clearTransferHistory(bus);
+    TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+    TEST_ASSERT_EQUAL_UINT32(3, bus.transferHistoryCount);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_CONFIG, bus.transferHistory[0].reg);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_SHUNT_CAL, bus.transferHistory[1].reg);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_ADC_CONFIG, bus.transferHistory[2].reg);
+    TEST_ASSERT_EQUAL_HEX16(adc, bus.lastWrite16);
+    TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+    clearReadHistory(bus);
+    bool ready = true;
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(0, 1, ready).ok());
+    TEST_ASSERT_FALSE(ready);
+    float value = -1.0f;
+    TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+    TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+    checkStalePowerAndSamples(dev);
+    TEST_ASSERT_EQUAL_UINT32(6, bus.readHistoryCount);
+    TEST_ASSERT_EQUAL_UINT8(6, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+    TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+    clearReadHistory(bus);
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    if (viaPoll) {
+      TEST_ASSERT_TRUE(dev.pollMeasurementReady(0, 1, ready).ok());
+      TEST_ASSERT_TRUE(ready);
+    }
+    TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+    TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(0, 1, ready).ok());
+    TEST_ASSERT_TRUE(ready);
+    TEST_ASSERT_EQUAL_UINT32(3, bus.readHistoryCount);
+    TEST_ASSERT_EQUAL_UINT8(1, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+    double total = -1;
+    TEST_ASSERT_TRUE(dev.readEnergy(total).ok());
+    TEST_ASSERT_TRUE(dev.readCharge(total).ok());
+    resetWriteTracking(bus);
+    TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+    TEST_ASSERT_EQUAL_UINT32(2, bus.writeAttemptCount);
+    TEST_ASSERT_TRUE(dev.readPower(value).ok());
+  }
+}
+
+void test_scale_setters_restart_only_active_shunt_conversions() {
+  for (bool range : {false, true}) {
+    for (Mode mode : {Mode::TRIG_ALL, Mode::TRIG_BUS, Mode::CONT_BUS, Mode::CONT_SHUNT}) {
+      FakeBus bus;
+      INA228::INA228 dev;
+      TEST_ASSERT_TRUE(dev.begin(makeScaleConfig(bus)).ok());
+      confirmContinuous(dev, bus);
+      const bool pending = mode == Mode::TRIG_ALL || mode == Mode::TRIG_BUS;
+      const bool restart = mode == Mode::TRIG_ALL || mode == Mode::CONT_SHUNT;
+      const Status started = dev.setMode(mode);
+      TEST_ASSERT_TRUE(pending ? started.inProgress() : started.ok());
+      const uint16_t adc = bus.reg16[cmd::REG_ADC_CONFIG];
+      // The one-shot finished, but nobody has read CNVRF yet.
+      bus.nowMs += mode == Mode::TRIG_ALL ? 4 : 3;
+      resetWriteTracking(bus);
+      bus.diagAlrt |= cmd::DIAG_CNVRF;
+      TEST_ASSERT_TRUE((range ? dev.setAdcRange(AdcRange::MV_40_96)
+                              : dev.setCalibration(0.010f, 1.0f)).ok());
+      TEST_ASSERT_EQUAL_UINT8(restart ? 1 : 0, bus.writeMatchCount[cmd::REG_ADC_CONFIG]);
+      TEST_ASSERT_EQUAL_HEX16(adc, bus.reg16[cmd::REG_ADC_CONFIG]);
+      TEST_ASSERT_EQUAL(!restart, (bus.diagAlrt & cmd::DIAG_CNVRF) != 0);
+      clearReadHistory(bus);
+      bool ready = false;
+      TEST_ASSERT_TRUE(dev.pollMeasurementReady(++bus.nowMs, 1, ready).ok());
+      TEST_ASSERT_EQUAL(!restart, ready);
+      TEST_ASSERT_EQUAL_UINT32(mode == Mode::CONT_SHUNT || mode == Mode::TRIG_BUS,
+                               bus.readHistoryCount);
+      if (mode == Mode::TRIG_ALL) {
+        float current = -1;
+        TEST_ASSERT_TRUE(dev.readCurrent(current).is(Err::MEASUREMENT_NOT_READY));
+        TEST_ASSERT_EQUAL_FLOAT(-1, current);
+      }
+      bus.nowMs += 3;
+      bus.diagAlrt |= cmd::DIAG_CNVRF;
+      TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+      TEST_ASSERT_TRUE(ready);
+      float value = 0;
+      const Status current = dev.readCurrent(value);
+      TEST_ASSERT_TRUE(restart ? current.ok() : current.is(Err::MEASUREMENT_NOT_READY));
+      if (mode == Mode::CONT_SHUNT) {
+        clearReadHistory(bus);
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_TRUE(ready);
+        TEST_ASSERT_EQUAL_UINT32(0, bus.readHistoryCount);
+        checkStalePowerAndSamples(dev);
+      }
+      if (mode == Mode::TRIG_ALL) {
+        // A confirmed trigger stays idle.
+        resetWriteTracking(bus);
+        TEST_ASSERT_TRUE((range ? dev.setAdcRange(AdcRange::MV_163_84)
+                                : dev.setCalibration(0.010f, 2.0f)).ok());
+        TEST_ASSERT_EQUAL_UINT8(0, bus.writeMatchCount[cmd::REG_ADC_CONFIG]);
+        TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+
+        // Change the scale just before the original trigger would finish.
+        TEST_ASSERT_TRUE(dev.triggerConversion(mode).inProgress());
+        bus.nowMs += 3;
+        TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+        resetWriteTracking(bus);
+        TEST_ASSERT_TRUE((range ? dev.setAdcRange(AdcRange::MV_40_96)
+                                : dev.setCalibration(0.010f, 1.0f)).ok());
+        TEST_ASSERT_EQUAL_UINT8(1, bus.writeMatchCount[cmd::REG_ADC_CONFIG]);
+        TEST_ASSERT_EQUAL_HEX16(adc, bus.lastWrite16);
+        clearReadHistory(bus);
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(++bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_FALSE(ready);
+        TEST_ASSERT_EQUAL_UINT32(0, bus.readHistoryCount);
+        bus.nowMs += 3;
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_FALSE(ready);
+        TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+        bus.diagAlrt |= cmd::DIAG_CNVRF;
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_TRUE(ready);
+        TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+      }
+    }
+  }
+}
+
+// Rewriting SHUNT_CAL ends accumulation even when the scale is unchanged.
+void test_identical_calibration_preserves_samples_but_ends_epoch() {
+  FakeBus bus;
+  bus.autoClearAccumulatorReset = true;
+  INA228::INA228 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeScaleConfig(bus)).ok());
+  confirmContinuous(dev, bus);
+  TEST_ASSERT_TRUE(dev.resetAccumulators().ok());
+  double total = 0;
+  TEST_ASSERT_TRUE(dev.readEnergy(total).ok());
+  TEST_ASSERT_TRUE(dev.readCharge(total).ok());
+  SettingsSnapshot settings{};
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_FALSE(settings.thresholdsDirty);
+  bus.reg24[cmd::REG_VSHUNT] = 0x03E800U;
+  bus.reg24[cmd::REG_CURRENT] = 0x200000U;
+  bus.reg24[cmd::REG_POWER] = 40960U;
+  RawSample held{};
+  TEST_ASSERT_TRUE(dev.readRawSample(held).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, held.configurationGeneration);
+
+  resetWriteTracking(bus);
+  TEST_ASSERT_TRUE(dev.setCalibration(0.010f, 2.0f).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, bus.writeAttemptCount);
+  TEST_ASSERT_EQUAL_UINT8(1, bus.writeMatchCount[cmd::REG_SHUNT_CAL]);
+  TEST_ASSERT_EQUAL_HEX16(500, bus.lastWrite16);
+  TEST_ASSERT_EQUAL_UINT8(0, bus.writeMatchCount[cmd::REG_ADC_CONFIG]);
+  IntegerSample converted{};
+  TEST_ASSERT_TRUE(dev.convertRawSample(held, converted).ok());
+  TEST_ASSERT_EQUAL_INT32(500, converted.currentMilliamps);
+  TEST_ASSERT_TRUE(dev.readIntegerSample(converted).ok());
+  TEST_ASSERT_EQUAL_UINT32(500, converted.powerMilliwatts);
+  Measurement measurement{};
+  TEST_ASSERT_TRUE(dev.readMeasurement(measurement).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.005f, measurement.shuntVoltageV);
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, measurement.currentA);
+  TEST_ASSERT_EQUAL_FLOAT(0.5f, measurement.powerW);
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_TRUE(settings.thresholdsDirty);
+  TEST_ASSERT_TRUE(dev.readEnergy(total).is(Err::ACCUMULATION_INVALID));
+  TEST_ASSERT_TRUE(dev.readCharge(total).is(Err::ACCUMULATION_INVALID));
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(3, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_EQUAL_UINT32(held.configurationGeneration, result.job.startConfigurationGeneration);
+  TEST_ASSERT_EQUAL_UINT32(held.configurationGeneration, result.job.configurationGeneration);
+}
+
+// SLYS021A Table 7-16. Reading DIAG_ALRT consumes CNVRF but leaves MATHOF.
+void test_scale_refresh_precedes_math_overflow() {
+  for (Mode mode : {Mode::SHUTDOWN, Mode::CONT_ALL}) {
+    FakeBus bus;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    cfg.mode = mode;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    if (mode == Mode::SHUTDOWN) {
+      confirmTrigger(dev, bus, Mode::TRIG_ALL);
+      TEST_ASSERT_TRUE(dev.setMode(mode).ok());
+    } else {
+      confirmContinuous(dev, bus);
+    }
+    TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+    bus.diagAlrt |= cmd::DIAG_MATHOF;
+    for (bool refreshed : {false, true}) {
+      if (refreshed) {
+        if (mode == Mode::SHUTDOWN) {
+          TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+        }
+        bus.nowMs += 4;
+        bus.diagAlrt |= cmd::DIAG_CNVRF | cmd::DIAG_MATHOF;
+        bool ready = false;
+        TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+        TEST_ASSERT_TRUE(ready);
+        TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+      }
+      const Err expected = refreshed ? Err::MATH_OVERFLOW : Err::MEASUREMENT_NOT_READY;
+      const bool readsDiag = refreshed || mode == Mode::CONT_ALL;
+      clearReadHistory(bus);
+      auto checkDiag = [&]() {
+        TEST_ASSERT_EQUAL_UINT32(readsDiag ? 1 : 0, bus.readHistoryCount);
+        TEST_ASSERT_EQUAL_UINT8(readsDiag ? 1 : 0, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+        DiagAlertSnapshot snapshot{};
+        TEST_ASSERT_TRUE(dev.getDiagAlertSnapshot(snapshot).ok());
+        TEST_ASSERT_EQUAL(readsDiag, snapshot.diag.mathOF);
+        TEST_ASSERT_BITS_HIGH(cmd::DIAG_MATHOF, bus.diagAlrt);
+        clearReadHistory(bus);
+      };
+      float value = -1;
+      TEST_ASSERT_TRUE(dev.readCurrent(value).is(expected));
+      TEST_ASSERT_EQUAL_FLOAT(-1, value);
+      checkDiag();
+      TEST_ASSERT_TRUE(dev.readPower(value).is(expected));
+      TEST_ASSERT_EQUAL_FLOAT(-1, value);
+      checkDiag();
+      IntegerSample integer{};
+      integer.currentMilliamps = -2;
+      TEST_ASSERT_TRUE(dev.readIntegerSample(integer).is(expected));
+      TEST_ASSERT_EQUAL_INT32(-2, integer.currentMilliamps);
+      checkDiag();
+      Measurement measurement{};
+      measurement.powerW = -3;
+      TEST_ASSERT_TRUE(dev.readMeasurement(measurement).is(expected));
+      TEST_ASSERT_EQUAL_FLOAT(-3, measurement.powerW);
+      checkDiag();
+      RawSample staged{};
+      staged.diagAlertValid = true;
+      staged.diagAlertRaw = 0x0201;
+      TEST_ASSERT_TRUE(dev.convertRawSample(staged, integer).is(expected));
+      TEST_ASSERT_EQUAL_INT32(-2, integer.currentMilliamps);
+      TEST_ASSERT_EQUAL_UINT32(0, bus.readHistoryCount);
+    }
+  }
+}
+
+// Consuming CNVRF ends the wait, even when it cannot establish the scale.
+void test_dirty_diag_completes_trigger_without_releasing_scale() {
+  for (bool hook : {false, true}) {
+    FakeBus bus;
+    INA228::INA228 dev;
+    Config cfg = makeScaleConfig(bus);
+    if (!hook) cfg.nowMs = nullptr;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    confirmContinuous(dev, bus);
+    TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+    queueWriteFailure(bus, cmd::REG_SHUNT_CAL);
+    TEST_ASSERT_TRUE(dev.setCalibration(0.010f, 1.0f).is(Err::I2C_ERROR));
+    TEST_ASSERT_EQUAL_UINT16(500, bus.reg16[cmd::REG_SHUNT_CAL]);
+    SettingsSnapshot settings{};
+    TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+    TEST_ASSERT_TRUE(settings.triggeredConversionPending);
+    bus.nowMs += 4;
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    uint16_t diag = 0;
+    TEST_ASSERT_TRUE(dev.readDiagAlertRaw(diag).ok());
+    TEST_ASSERT_BITS_HIGH(cmd::DIAG_CNVRF, diag);
+    TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+    DiagAlertSnapshot snapshot{};
+    TEST_ASSERT_TRUE(dev.getDiagAlertSnapshot(snapshot).ok());
+    TEST_ASSERT_BITS_HIGH(cmd::DIAG_CNVRF, snapshot.raw);
+    TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+    TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+    TEST_ASSERT_FALSE(settings.triggeredConversionPending);
+    TEST_ASSERT_EQUAL_UINT32(0, settings.triggeredConversionStartMs);
+    bool ready = true;
+    clearTransferHistory(bus);
+    TEST_ASSERT_TRUE(dev.isConversionReady(ready).is(Err::HARDWARE_STATE_UNKNOWN));
+    TEST_ASSERT_FALSE(ready);
+    TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).is(Err::HARDWARE_STATE_UNKNOWN));
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).is(Err::HARDWARE_STATE_UNKNOWN));
+    TEST_ASSERT_EQUAL_UINT32(0, bus.transferHistoryCount);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+    TEST_ASSERT_FALSE(ready);
+    // Conversion of staged counts checks the scale independently of the trigger wait.
+    IntegerSample out{};
+    TEST_ASSERT_TRUE(dev.convertRawSample(RawSample{}, out).is(Err::MEASUREMENT_NOT_READY));
+    float value = -1;
+    TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+    checkStalePowerAndSamples(dev);
+    bus.nowMs += 4;
+    bus.diagAlrt |= cmd::DIAG_CNVRF;
+    TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+    TEST_ASSERT_TRUE(ready);
+    TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+    TEST_ASSERT_TRUE(dev.readPower(value).ok());
+    TEST_ASSERT_TRUE(dev.convertRawSample(RawSample{}, out).ok());
+  }
+}
+
+// A successful verification read can consume CNVRF before a later timeout.
+void test_verify_timeout_after_first_diag_keeps_confirmed_trigger_ready() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeScaleConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.setMode(Mode::SHUTDOWN).ok());
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+  TEST_ASSERT_TRUE(dev.triggerConversion(Mode::TRIG_ALL).inProgress());
+  bus.nowMs += 4;
+  bus.reg24[cmd::REG_VSHUNT] = 0x0FA000U;
+  bus.reg24[cmd::REG_CURRENT] = 0x200000U;
+  bus.reg24[cmd::REG_POWER] = 40960U;
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  clearReadHistory(bus);
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "second verification DIAG timeout");
+  queueNthReadFailure(bus, cmd::REG_DIAG_ALRT, 2);
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startVerifyConfiguration(4, id).ok());
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).is(Err::I2C_TIMEOUT));
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(result.job.status.is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_EQUAL_UINT8(2, bus.readMatchCount[cmd::REG_DIAG_ALRT]);
+  TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+  SettingsSnapshot settings{};
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_FALSE(settings.triggeredConversionPending);
+  clearTransferHistory(bus);
+  bool ready = false;
+  TEST_ASSERT_TRUE(dev.pollMeasurementReady(bus.nowMs, 1, ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transferHistoryCount);
+  TEST_ASSERT_TRUE(dev.pollConversionReady(bus.nowMs, ready).ok());
+  TEST_ASSERT_FALSE(ready);
+  TEST_ASSERT_EQUAL_UINT32(1, bus.transferHistoryCount);
+  IntegerSample out{};
+  TEST_ASSERT_TRUE(dev.readIntegerSample(out).ok());
+  TEST_ASSERT_EQUAL_INT32(5000, out.shuntMicrovolts);
+  TEST_ASSERT_EQUAL_INT32(500, out.currentMilliamps);
+  TEST_ASSERT_EQUAL_UINT32(500, out.powerMilliwatts);
+}
+
+void test_scale_setter_failures_require_recovery_and_fresh_conversion() {
+  struct Failure { bool range; uint8_t reg; };
+  const Failure failures[] = {
+      {true, cmd::REG_CONFIG}, {true, cmd::REG_SHUNT_CAL}, {true, cmd::REG_ADC_CONFIG},
+      {false, cmd::REG_SHUNT_CAL}, {false, cmd::REG_ADC_CONFIG}};
+  for (const Failure& failure : failures) {
+    for (bool applied : {true, false}) {
+      for (Mode mode : {Mode::CONT_ALL, Mode::SHUTDOWN}) {
+        if (mode == Mode::SHUTDOWN && failure.reg == cmd::REG_ADC_CONFIG) continue;
+        FakeBus bus;
+        INA228::INA228 dev;
+        Config cfg = makeScaleConfig(bus);
+        cfg.mode = mode;
+        TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+        if (mode == Mode::SHUTDOWN) {
+          confirmTrigger(dev, bus, Mode::TRIG_ALL);
+          TEST_ASSERT_TRUE(dev.setMode(mode).ok());
+        } else {
+          confirmContinuous(dev, bus);
+        }
+        const float lsb = dev.currentLsb();
+        resetWriteTracking(bus);
+        bus.writeError = Status::Error(Err::I2C_TIMEOUT, "scale write timeout", -76);
+        if (applied) {
+          bus.applyThenFailWriteReg = failure.reg;
+          bus.applyThenFailWriteMatch = 1;
+        } else {
+          queueWriteFailure(bus, failure.reg);
+        }
+        const Status st = failure.range ? dev.setAdcRange(AdcRange::MV_40_96)
+                                        : dev.setCalibration(0.010f, 1.0f);
+        TEST_ASSERT_TRUE(st.is(Err::I2C_TIMEOUT));
+        TEST_ASSERT_EQUAL_INT32(-76, st.detail);
+        TEST_ASSERT_TRUE(dev.hardwareState() == HardwareState::RESYNC_REQUIRED);
+        TEST_ASSERT_TRUE(dev.getConfig().adcRange == AdcRange::MV_163_84);
+        TEST_ASSERT_EQUAL_FLOAT(2.0f, dev.getConfig().maxExpectedCurrentA);
+        TEST_ASSERT_EQUAL_FLOAT(lsb, dev.currentLsb());
+        SettingsSnapshot settings{};
+        TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+        TEST_ASSERT_EQUAL_UINT16(500, settings.shuntCal);
+        TEST_ASSERT_TRUE((settings.dirtyRegisterMask & (1ULL << failure.reg)) != 0);
+        if (failure.reg == cmd::REG_ADC_CONFIG) {
+          TEST_ASSERT_EQUAL_UINT64(failure.range ? 7 : 6, settings.dirtyRegisterMask);
+        }
+        bus.diagAlrt |= cmd::DIAG_CNVRF;
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        TEST_ASSERT_EQUAL_UINT16(500, bus.reg16[cmd::REG_SHUNT_CAL]);
+        TEST_ASSERT_BITS_LOW(cmd::CONFIG_ADCRANGE, bus.reg16[cmd::REG_CONFIG]);
+        float value = -1;
+        TEST_ASSERT_TRUE(dev.readCurrent(value).is(Err::MEASUREMENT_NOT_READY));
+        if (!failure.range) {
+          // Replay also gated the shunt. Replace only that channel and current.
+          TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+          checkStalePowerAndSamples(dev);
+          confirmTrigger(dev, bus, Mode::TRIG_SHUNT);
+          TEST_ASSERT_TRUE(dev.setMode(mode).ok());
+        }
+        const Status shunt = dev.readShuntVoltage(value);
+        TEST_ASSERT_TRUE(failure.range ? shunt.is(Err::MEASUREMENT_NOT_READY) : shunt.ok());
+        checkStalePowerAndSamples(dev);
+        if (mode == Mode::SHUTDOWN) {
+          confirmTrigger(dev, bus, Mode::TRIG_ALL);
+        } else {
+          bus.diagAlrt |= cmd::DIAG_CNVRF;
+        }
+        TEST_ASSERT_TRUE(dev.readCurrent(value).ok());
+        TEST_ASSERT_TRUE(dev.readPower(value).ok());
+      }
+    }
+  }
+}
+
+void test_scale_staleness_survives_rebind_and_clears_on_sample_job() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  Config cfg = makeScaleConfig(bus);
+  cfg.mode = Mode::SHUTDOWN;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+  cfg = dev.getConfig();
+  dev.end();
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  float value = -1;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+  uint32_t id = 0;
+  TEST_ASSERT_TRUE(dev.startInstantaneousSample(12, id).ok());
+  TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 3).inProgress());
+  bus.nowMs += 4;
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+  TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+  TEST_ASSERT_TRUE(result.hasInstantaneousSample);
+  TEST_ASSERT_EQUAL_INT32(2500, result.instantaneousSample.values.shuntMicrovolts);
+  TEST_ASSERT_NOT_EQUAL(0, result.instantaneousSample.raw.configurationGeneration);
+  TEST_ASSERT_EQUAL_UINT32(result.job.configurationGeneration,
+                           result.instantaneousSample.raw.configurationGeneration);
+  TEST_ASSERT_FALSE(result.instantaneousSample.raw.scaleStale);
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.0025f, value);
+  TEST_ASSERT_TRUE(dev.readPower(value).ok());
+}
+
+void test_raw_sample_scale_at_first_count_survives_later_cnvrf() {
+  FakeBus bus;
+  INA228::INA228 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeScaleConfig(bus)).ok());
+  confirmContinuous(dev, bus);
+  RawSample before{}, during{}, after{}, staged{};
+  bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+  TEST_ASSERT_TRUE(dev.readRawSample(before).ok());
+  TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+  IntegerSample converted{};
+  converted.shuntMicrovolts = -1;
+  TEST_ASSERT_TRUE(dev.convertRawSample(before, converted).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_TRUE(dev.convertRawSample(staged, converted).is(Err::MEASUREMENT_NOT_READY));
+  bus.diagAlrt |= cmd::DIAG_CNVRF;  // readRawSample checks DIAG after the five counts.
+  TEST_ASSERT_TRUE(dev.readRawSample(during).ok());
+  TEST_ASSERT_TRUE(dev.readRawSample(after).ok());
+  TEST_ASSERT_NOT_EQUAL(0, before.configurationGeneration);
+  TEST_ASSERT_NOT_EQUAL(before.configurationGeneration, during.configurationGeneration);
+  TEST_ASSERT_EQUAL_UINT32(during.configurationGeneration, after.configurationGeneration);
+  TEST_ASSERT_FALSE(before.scaleStale);
+  TEST_ASSERT_TRUE(during.scaleStale);
+  TEST_ASSERT_FALSE(after.scaleStale);
+  TEST_ASSERT_TRUE(dev.convertRawSample(before, converted).is(Err::STALE_RESULT));
+  TEST_ASSERT_TRUE(dev.convertRawSample(during, converted).is(Err::STALE_RESULT));
+  TEST_ASSERT_EQUAL_INT32(-1, converted.shuntMicrovolts);
+  TEST_ASSERT_TRUE(dev.convertRawSample(after, converted).ok());
+  TEST_ASSERT_EQUAL_INT32(2500, converted.shuntMicrovolts);
+  TEST_ASSERT_TRUE(dev.convertRawSample(staged, converted).ok());
+}
+
+void test_only_post_restart_diag_can_confirm_scale_during_initialization() {
+  for (JobKind kind : {JobKind::INITIALIZE, JobKind::REINITIALIZE, JobKind::RESET}) {
+    for (Mode mode : {Mode::CONT_ALL, Mode::TRIG_ALL, Mode::SHUTDOWN}) {
+      FakeBus bus;
+      INA228::INA228 dev;
+      Config cfg = makeScaleConfig(bus);
+      cfg.mode = mode;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      TEST_ASSERT_TRUE(dev.setAdcRange(AdcRange::MV_40_96).ok());
+      cfg = dev.getConfig();
+      uint32_t id = 0;
+      if (kind == JobKind::INITIALIZE) {
+        TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+        TEST_ASSERT_TRUE(dev.startInitialize(0, id).ok());
+      } else if (kind == JobKind::REINITIALIZE) {
+        TEST_ASSERT_TRUE(dev.invalidateHardwareState(Status::Ok()).ok());
+        TEST_ASSERT_TRUE(dev.startReinitialize(0, id).ok());
+      } else {
+        TEST_ASSERT_TRUE(dev.startReset(0, id).ok());
+        TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 1).inProgress());
+        bus.nowMs += 10;
+        TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 1).inProgress());
+      }
+      TEST_ASSERT_TRUE(dev.pollJob(bus.nowMs, 9).inProgress());
+      bus.nowMs += 4;
+      bus.diagAlrt |= cmd::DIAG_CNVRF;
+      TEST_ASSERT_TRUE(pollCooperativeToTerminal(dev, bus).ok());
+      JobResult result{};
+      TEST_ASSERT_TRUE(dev.takeJobResult(id, result).ok());
+      TEST_ASSERT_BITS_LOW(cmd::DIAG_CNVRF, bus.diagAlrt);
+      float value = 0;
+      if (mode == Mode::SHUTDOWN) {
+        TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+      } else {
+        TEST_ASSERT_TRUE(dev.readPower(value).ok());
+      }
+    }
+  }
+}
+
 void test_uncalibrated_adc_range_change_updates_plan_full_scale() {
   FakeBus bus;
   INA228::INA228 dev;
   TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  confirmContinuous(dev, bus);
 
   CalibrationPlan plan{};
   TEST_ASSERT_TRUE(dev.getCalibrationPlan(plan).ok());
@@ -6055,6 +7456,13 @@ void test_uncalibrated_adc_range_change_updates_plan_full_scale() {
   TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(AdcRange::MV_40_96),
                           static_cast<uint8_t>(settings.adcRange));
+  float value = -1;
+  bus.reg24[cmd::REG_VSHUNT] = 0x07D000U;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).is(Err::MEASUREMENT_NOT_READY));
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, value);
+  bus.diagAlrt |= cmd::DIAG_CNVRF;
+  TEST_ASSERT_TRUE(dev.readShuntVoltage(value).ok());
+  TEST_ASSERT_EQUAL_FLOAT(0.0025f, value);
 }
 
 // ===========================================================================
@@ -6179,7 +7587,7 @@ int main() {
   RUN_TEST(test_verify_configuration_failure_injection_covers_every_transfer_stage);
   RUN_TEST(test_verify_configuration_is_read_only_bounded_and_generation_stable);
   RUN_TEST(test_verify_configuration_distinguishes_inconclusive_transport_from_disproof);
-  RUN_TEST(test_verify_configuration_diag_failure_clears_pending_trigger_timing);
+  RUN_TEST(test_verify_configuration_diag_failure_keeps_trigger_until_completion);
   RUN_TEST(test_job_identity_exactly_once_and_rebinding_do_not_leak_context);
   RUN_TEST(test_cancel_and_timeout_are_bus_silent_with_precise_effects);
   RUN_TEST(test_triggered_sample_sequence_wait_budget_and_atomic_result);
@@ -6211,10 +7619,39 @@ int main() {
   RUN_TEST(test_retained_reset_and_replay_wrappers_are_bounded_or_restricted);
   RUN_TEST(test_verified_reinitialization_clears_failure_streak_after_invalidation);
   RUN_TEST(test_latched_offline_policy_remains_explicit_legacy_opt_in);
+  RUN_TEST(test_offline_precedes_stale_shunt_voltage);
+  RUN_TEST(test_offline_precedes_stale_current);
+  RUN_TEST(test_offline_precedes_stale_power);
+  RUN_TEST(test_offline_precedes_stale_measurement);
+  RUN_TEST(test_offline_precedes_stale_integer_sample);
   RUN_TEST(test_passive_health_never_suppresses_owner_requested_transport);
   RUN_TEST(test_wait_origin_newer_than_caller_timestamp_does_not_skip_wait);
   RUN_TEST(test_reset_marks_thresholds_dirty_and_reports_full_dirty_register_set);
   RUN_TEST(test_invalidate_preserves_dirty_evidence_and_bind_clears_advisories);
+  RUN_TEST(test_shutdown_replay_rejects_retained_counts_across_sessions);
+  RUN_TEST(test_power_on_and_recovery_reject_default_counts);
+  RUN_TEST(test_each_continuous_read_confirms_first_conversion_without_polling);
+  RUN_TEST(test_pre_shutdown_cnvrf_cannot_confirm_replay);
+  RUN_TEST(test_interrupted_replay_requires_conversion_after_recovery);
+  RUN_TEST(test_first_sample_stays_stale_and_shunt_trigger_leaves_power_pending);
+  RUN_TEST(test_saved_scalar_and_job_samples_expire_across_sessions);
+  RUN_TEST(test_saved_sample_expires_on_changed_calibration);
+  RUN_TEST(test_saved_sample_expires_on_software_reset);
+  RUN_TEST(test_saved_sample_expires_on_recovery);
+  RUN_TEST(test_reset_requires_new_counts_after_replay);
+  RUN_TEST(test_applied_reset_timeout_requires_new_counts_after_recovery);
+  RUN_TEST(test_range_change_requires_each_channel_to_be_replaced);
+  RUN_TEST(test_legacy_calibration_rejects_retained_current_and_power);
+  RUN_TEST(test_continuous_range_restart_and_freshness_without_clock);
+  RUN_TEST(test_scale_setters_restart_only_active_shunt_conversions);
+  RUN_TEST(test_identical_calibration_preserves_samples_but_ends_epoch);
+  RUN_TEST(test_scale_refresh_precedes_math_overflow);
+  RUN_TEST(test_dirty_diag_completes_trigger_without_releasing_scale);
+  RUN_TEST(test_verify_timeout_after_first_diag_keeps_confirmed_trigger_ready);
+  RUN_TEST(test_scale_setter_failures_require_recovery_and_fresh_conversion);
+  RUN_TEST(test_scale_staleness_survives_rebind_and_clears_on_sample_job);
+  RUN_TEST(test_raw_sample_scale_at_first_count_survives_later_cnvrf);
+  RUN_TEST(test_only_post_restart_diag_can_confirm_scale_during_initialization);
   RUN_TEST(test_uncalibrated_adc_range_change_updates_plan_full_scale);
   return UNITY_END();
 }

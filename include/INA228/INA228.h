@@ -44,6 +44,9 @@ struct Measurement {
 };
 
 /// @brief Raw measurement register values.
+///
+/// The driver records the generation and scale state before reading any counts.
+/// A later DIAG_ALRT read cannot establish the scale of these earlier counts.
 struct RawSample {
   int32_t vshunt = 0;   ///< Raw shunt voltage (20-bit, signed, bits 23:4)
   uint32_t vbus = 0;    ///< Raw bus voltage (20-bit, unsigned, bits 23:4)
@@ -59,6 +62,8 @@ struct RawSample {
   bool mathOverflow = false;   ///< MATHOF was observed before accumulator read
   bool diagAlertValid = false; ///< True when diagAlertRaw came from DIAG_ALRT
   uint16_t diagAlertRaw = 0;   ///< DIAG_ALRT captured before accumulator reads
+  uint32_t configurationGeneration = 0; ///< Driver generation, or zero for caller-staged counts
+  bool scaleStale = false;     ///< Counts may reflect reset defaults or an earlier scale
 };
 
 /// @brief Fixed-unit integer measurement sample for bounded poll consumers.
@@ -103,7 +108,7 @@ struct SettingsSnapshot {
   uint64_t dirtyRegisterMask = 0;      ///< Bit mask of possibly dirty registers, indexed by register address
   Status hardwareDirtyCause{};         ///< First failure/status that made hardwareDirty true
   bool thresholdsDirty = false;        ///< Sticky advisory that thresholds may not match active scale
-  bool triggeredConversionPending = false; ///< Triggered MODE conversion still awaits CNVRF
+  bool triggeredConversionPending = false; ///< Triggered MODE conversion still awaits confirmation
   uint32_t triggeredConversionStartMs = 0; ///< Stored origin; zero is also a valid timestamp
 };
 
@@ -250,6 +255,9 @@ struct InstantaneousSample {
 };
 
 /// @brief Cache-only cooperative job state.
+/// Configuration generations continue across sessions of this instance.
+/// Initialization starts at the previous generation and advances it on success.
+/// The 32-bit counter skips zero on wrap.
 struct JobSnapshot {
   JobKind kind = JobKind::NONE;         ///< Operation kind
   JobState state = JobState::IDLE;     ///< Current lifecycle state
@@ -307,12 +315,16 @@ public:
   Status bind(const Config& config);
 
   /// Start staged identity/configuration/calibration initialization.
+  /// After success, scaled reads can return MEASUREMENT_NOT_READY until
+  /// a new conversion is confirmed. See begin() for readiness handling.
   /// @param requestToken Caller-defined correlation token
   /// @param operationId Receives the new driver-assigned operation identity
   /// @return Status::Ok() when started, or a precondition error
   Status startInitialize(uint32_t requestToken, uint32_t& operationId);
 
   /// Start the same verified sequence after invalidation or reappearance.
+  /// Even with unchanged settings, scaled reads can return MEASUREMENT_NOT_READY
+  /// until a new conversion is confirmed. See begin().
   /// @param requestToken Caller-defined correlation token
   /// @param operationId Receives the new driver-assigned operation identity
   /// @return Status::Ok() when started, or a precondition error
@@ -324,6 +336,11 @@ public:
   /// accumulator epoch. A semantic mismatch, definite address absence,
   /// identity/revision failure, or MEMSTAT failure disproves that state and
   /// requires verified reinitialization.
+  /// After an inconclusive DIAG_ALRT failure, take the failed result and
+  /// check driver health. If the driver is OFFLINE under LATCH_OFFLINE,
+  /// call recover() first. In triggered mode this starts a new conversion.
+  /// Use pollMeasurementReady(nowMs, 1, ready) to check completion. An earlier
+  /// read may have confirmed the trigger and cleared the live CNVRF flag.
   /// @param requestToken Caller-defined correlation token
   /// @param operationId Receives the new driver-assigned operation identity
   /// @return Status::Ok() when started, or a precondition error
@@ -346,6 +363,10 @@ public:
   /// Requires initialized, synchronized hardware and is bus-silent until
   /// pollJob() performs the reset write. The startup wait begins after that
   /// callback returns and the terminal result remains available exactly once.
+  /// After reset, shunt voltage, current and power return MEASUREMENT_NOT_READY
+  /// until a new conversion refreshes them. In shutdown, call
+  /// triggerConversion(Mode::TRIG_ALL) first. Use pollMeasurementReady()
+  /// for that trigger or for continuous conversion with shunt and bus enabled.
   /// @param requestToken Caller-defined correlation token
   /// @param operationId Receives the new driver-assigned operation identity
   /// @return Status::Ok() when started, or a precondition error
@@ -362,7 +383,7 @@ public:
   /// A zero budget is valid and can advance an elapsed wait gate without I2C.
   /// Timed write transitions use Config::nowMs after callback return, or use
   /// the next call's @p nowMs as a bus-silent origin when the hook is unset.
-  /// Explicit and hooked timestamps must share one wrap-safe monotonic domain.
+  /// Explicit and hooked timestamps must share the 1 ms clock described by NowMsFn.
   /// There are no driver retries.
   /// @param nowMs Current monotonic timestamp in milliseconds
   /// @param maxTransfers Maximum transport callbacks permitted on this call
@@ -454,6 +475,11 @@ public:
   /// @note Startup verifies MEMSTAT by reading DIAG_ALRT. The observed evidence
   /// is preserved in getDiagAlertSnapshot(), but the hardware read can still
   /// clear CNVRF and latched diagnostic evidence.
+  /// @note Shunt voltage, current and power return MEASUREMENT_NOT_READY
+  /// until a new conversion confirms their scale. In continuous mode repeat
+  /// the read or call pollMeasurementReady(). In shutdown first call
+  /// triggerConversion(Mode::TRIG_ALL), then use pollMeasurementReady().
+  /// Shunt voltage and current need shunt conversion. Power also needs bus.
   /// @note If @p config selects a triggered mode without Config::nowMs, a
   /// successful initialization leaves its conversion origin unresolved until
   /// pollJob(), pollConversionReady(), pollMeasurementReady(), or tick()
@@ -474,6 +500,7 @@ public:
   ///
   /// This is local teardown only. Use setMode(Mode::SHUTDOWN) first when the
   /// application wants an observable, status-returning hardware shutdown.
+  /// A pending scale refresh survives teardown because hardware retains counts.
   void end();
 
   /// Check whether cooperative or synchronous initialization is still valid
@@ -499,6 +526,8 @@ public:
   /// otherwise the precise validation or transport error.
   /// @note Recovery verifies MEMSTAT by reading DIAG_ALRT. The observed
   /// evidence is preserved, but the hardware read is status-clearing.
+  /// @note As with begin(), scaled reads can return MEASUREMENT_NOT_READY
+  /// until the driver confirms a new conversion with the restored settings.
   /// @note Without Config::nowMs, this synchronous convenience does not use
   /// the zero clock fallback to resolve a deferred triggered-conversion origin.
   /// The next explicit readiness timestamp still establishes that origin.
@@ -571,25 +600,29 @@ public:
   /// power fields. Use scalar voltage/temperature reads or readRawSample() for
   /// uncalibrated bring-up.
   ///
-  /// Continuous modes return the latest hardware register contents available at
-  /// read time; they do not guarantee freshness since the previous call. While
-  /// a driver-tracked triggered conversion is pending, this returns
-  /// MEASUREMENT_NOT_READY and leaves @p out unchanged. ENERGY and CHARGE are
+  /// Continuous reads can repeat values. An unfinished trigger or pending
+  /// scale refresh returns MEASUREMENT_NOT_READY and leaves @p out unchanged.
+  /// After setup, recovery, reset or a scale change, confirm a conversion
+  /// with both shunt and bus enabled. ENERGY and CHARGE are
   /// reported only when their validity flags are true. After observing a wrap,
   /// the driver skips that register and keeps its validity flag false until
   /// verified accumulator reset. The other channels remain available subject
   /// to their own checks. A successful sample reports the live DIAG_ALRT
   /// bits even when neither accumulator is eligible. Reading an accumulator
   /// can clear its hardware overflow flag.
-  /// @note DIAG_ALRT.MATHOF is not cleared by reading DIAG_ALRT. A
-  /// MATH_OVERFLOW result remains latched until another triggered conversion or
-  /// resetAccumulators() clears it.
+  /// @note A pending scale refresh takes precedence over MATH_OVERFLOW.
+  /// In shutdown this returns MEASUREMENT_NOT_READY without reading DIAG_ALRT.
+  /// In continuous mode one destructive DIAG_ALRT read checks CNVRF and saves
+  /// evidence in getDiagAlertSnapshot(). MATHOF stays latched until a triggered
+  /// conversion or resetAccumulators() clears it.
   /// @param out Measurement result
   /// @return Status::Ok() on success
   Status readMeasurement(Measurement& out);
 
   /// Read raw register values for all channels.
   ///
+  /// Retained counts remain readable after setup, recovery, reset or a scale change.
+  /// Check RawSample::scaleStale before using them for conversion.
   /// Continuous modes return the latest hardware register contents available at
   /// read time; they do not guarantee freshness since the previous call. While
   /// a driver-tracked triggered conversion is pending, this returns
@@ -607,14 +640,19 @@ public:
 
   /// Read fixed-unit integer values for voltage, temperature, current, and power.
   ///
+  /// An unfinished trigger or pending scale refresh returns MEASUREMENT_NOT_READY
+  /// and leaves @p out unchanged. After setup, recovery, reset or a scale
+  /// change, confirm a conversion with shunt and bus enabled.
+  ///
   /// This convenience call does not read ENERGY or CHARGE, so it does not
-  /// consume accumulator overflow evidence. It still performs multiple backend
-  /// transfers and a destructive DIAG_ALRT read before current-derived fields;
-  /// bounded poll owners that need one register transfer per poll should stage
-  /// raw register reads and use convertRawSample().
-  /// @note DIAG_ALRT.MATHOF is not cleared by that read. A MATH_OVERFLOW result
-  /// remains latched until another triggered conversion or resetAccumulators()
-  /// clears it.
+  /// consume accumulator overflow evidence. It performs multiple transfers on
+  /// success. For one register transfer per poll, stage raw register reads and
+  /// use convertRawSample().
+  /// @note A pending scale refresh takes precedence over MATH_OVERFLOW.
+  /// In shutdown this returns MEASUREMENT_NOT_READY without reading DIAG_ALRT.
+  /// In continuous mode one destructive DIAG_ALRT read checks CNVRF and saves
+  /// evidence in getDiagAlertSnapshot(). MATHOF stays latched until a triggered
+  /// conversion or resetAccumulators() clears it.
   /// @param out IntegerSample result
   /// @return Status::Ok() on success
   Status readIntegerSample(IntegerSample& out);
@@ -625,12 +663,20 @@ public:
   /// It requires an initialized, calibrated, clean driver because current and
   /// power scaling depend on the cached SHUNT_CAL/current-LSB contract.
   /// ENERGY and CHARGE fields in @p raw are ignored.
-  /// @note Returns MATH_OVERFLOW when valid raw DIAG_ALRT evidence contains
-  /// MATHOF. The latch remains set until another triggered conversion or
-  /// resetAccumulators() clears it.
+  /// While any scale refresh is pending this returns MEASUREMENT_NOT_READY.
+  /// It then rejects scaleStale or a different nonzero configurationGeneration
+  /// with STALE_RESULT. Both errors leave @p out unchanged. This rejects the
+  /// instance's own samples from an earlier range, calibration or session.
+  /// The driver cannot verify the scale of caller-staged counts (generation
+  /// zero) or samples from another instance. Discard them on scale changes.
+  /// @note The refresh and sample checks precede MATH_OVERFLOW. This call
+  /// uses only the supplied DIAG_ALRT evidence and never reads the device.
+  /// A valid MATHOF bit returns MATH_OVERFLOW. The hardware latch stays set
+  /// until another triggered conversion or resetAccumulators() clears it.
   /// @param raw Raw register sample or staged raw values
   /// @param out IntegerSample result
-  /// @return Status::Ok(), MATH_OVERFLOW, or a calibration/state error
+  /// @return Status::Ok(), MEASUREMENT_NOT_READY, STALE_RESULT, MATH_OVERFLOW,
+  /// or a calibration/state error
   Status convertRawSample(const RawSample& raw, IntegerSample& out) const;
 
   /// Start a triggered one-shot measurement.
@@ -642,15 +688,17 @@ public:
   /// @return Err::IN_PROGRESS when started, or a validation/transport error
   Status startTriggeredMeasurement(Mode mode = Mode::TRIG_ALL);
 
-  /// Poll triggered measurement readiness with an explicit instruction budget.
+  /// Poll measurement readiness with an explicit instruction budget.
   ///
-  /// Delay gates consume zero instructions. Once the software conversion
-  /// deadline has elapsed, this performs at most one DIAG_ALRT read when
-  /// maxInstructions is greater than zero.
+  /// Pending triggers follow pollConversionReady(), including its bounded
+  /// wait after an inconclusive verification read. Delay gates use no I2C.
+  /// If continuous conversion can refresh a stale channel, one destructive
+  /// DIAG_ALRT read reports CNVRF. Otherwise an idle driver
+  /// reports ready without I2C, even in shutdown. A channel omitted from
+  /// the conversion can still require a scale refresh.
   /// @param nowMs Current monotonic timestamp in milliseconds
   /// @param maxInstructions Maximum transport callbacks allowed, from 1 upward
-  /// @param ready True when a tracked trigger is ready or when no trigger is
-  /// pending. With no pending trigger this returns true without reading CNVRF.
+  /// @param ready True when no applicable wait remains
   /// @return Status::Ok() when polled, or a validation/transport error
   Status pollMeasurementReady(uint32_t nowMs, uint8_t maxInstructions,
                               bool& ready);
@@ -702,7 +750,11 @@ public:
   }
 
   /// Read shunt voltage in volts
-  /// @note Returns MEASUREMENT_NOT_READY while a triggered conversion is pending.
+  /// @note An unfinished trigger or pending shunt refresh returns
+  /// MEASUREMENT_NOT_READY and leaves @p out unchanged. Setup, recovery,
+  /// reset and range changes require a new shunt conversion.
+  /// During a refresh, continuous shunt mode reads DIAG_ALRT once to check
+  /// CNVRF. This can clear live flags. Calibration alone leaves VSHUNT usable.
   /// @param out Shunt voltage (V)
   /// @return Status::Ok() on success
   Status readShuntVoltage(float& out);
@@ -720,21 +772,27 @@ public:
   Status readTemperature(float& out);
 
   /// Read calculated current in amperes (requires calibration)
-  /// @note Returns MEASUREMENT_NOT_READY while a triggered conversion is pending.
-  /// @note Returns MATH_OVERFLOW when DIAG_ALRT.MATHOF indicates current or
-  /// power data may be invalid; this check performs a destructive DIAG_ALRT
-  /// read and preserves the evidence in getDiagAlertSnapshot(). MATHOF itself
-  /// remains latched until another triggered conversion or resetAccumulators().
+  /// @note An unfinished trigger or pending current refresh returns
+  /// MEASUREMENT_NOT_READY and leaves @p out unchanged. Setup, recovery,
+  /// reset and scale changes require a new shunt conversion.
+  /// @note A pending refresh takes precedence over MATH_OVERFLOW. In shutdown
+  /// the driver skips DIAG_ALRT while waiting. In continuous mode it reads
+  /// DIAG_ALRT once to check CNVRF. The destructive read preserves evidence in
+  /// getDiagAlertSnapshot(). Once refreshed, a latched MATHOF returns
+  /// MATH_OVERFLOW until another triggered conversion or resetAccumulators().
   /// @param out Current (A)
   /// @return Status::Ok() on success
   Status readCurrent(float& out);
 
   /// Read calculated power in watts (requires calibration)
-  /// @note Returns MEASUREMENT_NOT_READY while a triggered conversion is pending.
-  /// @note Returns MATH_OVERFLOW when DIAG_ALRT.MATHOF indicates current or
-  /// power data may be invalid; this check performs a destructive DIAG_ALRT
-  /// read and preserves the evidence in getDiagAlertSnapshot(). MATHOF itself
-  /// remains latched until another triggered conversion or resetAccumulators().
+  /// @note An unfinished trigger or pending power refresh returns
+  /// MEASUREMENT_NOT_READY and leaves @p out unchanged. Setup, recovery,
+  /// reset and scale changes require a new conversion with shunt and bus enabled.
+  /// @note A pending refresh takes precedence over MATH_OVERFLOW. In shutdown
+  /// the driver skips DIAG_ALRT while waiting. In continuous mode it reads
+  /// DIAG_ALRT once to check CNVRF. The destructive read preserves evidence in
+  /// getDiagAlertSnapshot(). Once refreshed, a latched MATHOF returns
+  /// MATH_OVERFLOW until another triggered conversion or resetAccumulators().
   /// @param out Power (W)
   /// @return Status::Ok() on success
   Status readPower(float& out);
@@ -760,6 +818,7 @@ public:
   Status readCharge(double& out);
 
   /// Check if conversion is ready using Config::nowMs when a trigger is pending.
+  /// Uses the same verification failure rule as pollConversionReady().
   /// @note With no Config::nowMs hook, this remains bus-silent and reports not
   /// ready while a trigger is pending. Use pollConversionReady(nowMs, ...) or
   /// tick(nowMs) to establish and advance the time origin.
@@ -777,12 +836,16 @@ public:
   /// In that case the first explicit timestamp after the successful trigger
   /// write only anchors the origin and performs no I2C; the full conversion
   /// interval follows before CNVRF can be inspected.
-  /// CNVRF remains authoritative after the software deadline has elapsed.
+  /// A pending trigger normally requires CNVRF. An inconclusive DIAG_ALRT
+  /// failure during configuration verification may have consumed it. Only
+  /// then can a successful poll without CNVRF confirm completion after the
+  /// upper bound. This includes wake-up, oscillator and whole-ms margins.
+  /// The longer of the initial and current timing bounds applies.
   /// @note After the software deadline elapses this performs a destructive
   /// DIAG_ALRT read to observe CNVRF. Evidence from that read is preserved in
   /// getDiagAlertSnapshot(), but hardware status bits can still be cleared.
   /// @param nowMs Current monotonic timestamp in milliseconds
-  /// @param ready Cleared before polling, then set true if CNVRF was observed on this poll
+  /// @param ready Cleared before polling, then set true on CNVRF or bounded completion
   /// @return Status::Ok() on success
   Status pollConversionReady(uint32_t nowMs, bool& ready);
 
@@ -803,7 +866,7 @@ public:
   ///
   /// After a triggered conversion completes, the device powers down but keeps
   /// the triggered MODE field. SettingsSnapshot::triggeredConversionPending
-  /// distinguishes the active conversion from the completed idle state.
+  /// stays true until the driver confirms completion, even if the ADC is idle.
   /// @param out Receives the cached ADC_CONFIG.MODE field
   /// @return Status::Ok(), or Err::NOT_INITIALIZED
   Status getMode(Mode& out) const;
@@ -852,6 +915,13 @@ public:
   /// SHUNT_CAL write fails, the driver attempts to roll back CONFIG. Even
   /// after successful rollback, converted reads return Err::HARDWARE_STATE_UNKNOWN
   /// until verified recovery. A failed rollback marks CONFIG dirty too.
+  /// A range change rewrites ADC_CONFIG once after SHUNT_CAL in continuous
+  /// shunt modes or for an unconfirmed shunt trigger. This restarts the
+  /// conversion and its wait even if the chip already finished the one-shot.
+  /// A failed restart leaves the old cache in place. Call recover() on write
+  /// failure. Even after recovery, confirm a shunt conversion for VSHUNT and
+  /// CURRENT. POWER needs shunt and bus in the same conversion. Repeating the
+  /// current range adds no restart or refresh requirement.
   ///
   /// @note Existing alert thresholds are not re-encoded. SettingsSnapshot
   /// thresholdsDirty is set after a scale change so applications can reapply
@@ -869,12 +939,17 @@ public:
   ///
   /// This legacy setter rejects clamping and range violations before I2C.
   /// Rebind to change a fixed-unit configuration. Cache and scaling update
-  /// only after the register write succeeds.
+  /// only after all writes succeed. Changed inputs cause one ADC_CONFIG write
+  /// in continuous shunt modes or for an unconfirmed shunt trigger. This
+  /// restarts the conversion and its wait even if the chip already finished it.
+  /// On write failure, call recover() to restore the previous plan.
+  /// After a change or an uncertain write, confirm a fresh shunt conversion
+  /// for CURRENT. Include bus conversion for POWER. VSHUNT keeps its scale.
   ///
-  /// A successful calibration change invalidates accumulation readiness and
-  /// marks SettingsSnapshot::thresholdsDirty so engineering-unit thresholds can
-  /// be reapplied for the new scale. The flag is sticky until a fresh bind()
-  /// or end() lifecycle reset; reinitializing hardware does not clear it.
+  /// Every successful call ends the accumulator epoch and sets
+  /// SettingsSnapshot::thresholdsDirty. The flag stays set until bind() or end().
+  /// Repeating both inputs writes only SHUNT_CAL and keeps the generation
+  /// unchanged. Instantaneous readings and saved raw samples remain usable.
   /// @param shuntOhm Shunt resistance in ohms
   /// @param maxCurrentA Maximum expected current in amps
   /// @return Status::Ok() on success
@@ -1010,6 +1085,10 @@ public:
   /// The job writes reset, waits the datasheet startup time through
   /// pollResetJob(), verifies CONFIG, IDs, and MEMSTAT one register read at a
   /// time, then replays cached configuration/calibration.
+  /// Shunt voltage, current and power return MEASUREMENT_NOT_READY until a
+  /// new conversion refreshes them. In shutdown, trigger Mode::TRIG_ALL first.
+  /// Use pollMeasurementReady() for that trigger or continuous conversion
+  /// with shunt and bus enabled.
   /// @return Status::Ok() when started, or a precondition error
   Status startResetJob();
 
@@ -1097,12 +1176,13 @@ public:
   // Timing
   // =========================================================================
 
-  /// Estimate total conversion time in microseconds based on current config
-  /// @return Conversion time in microseconds
+  /// Estimate nominal conversion time, including the configured initial delay.
+  /// Allow for oscillator tolerance and check CNVRF before using new counts.
+  /// @return Nominal conversion time in microseconds
   uint32_t estimateConversionTimeUs() const;
 
-  /// Estimate total conversion time in milliseconds (rounded up)
-  /// @return Conversion time in milliseconds
+  /// Round the nominal estimate from estimateConversionTimeUs() up to milliseconds.
+  /// @return Nominal conversion time in milliseconds
   uint32_t estimateConversionTimeMs() const;
 
   /// Get cached CURRENT_LSB value (amps per LSB)
@@ -1219,18 +1299,19 @@ private:
   Status _ensureHardwareClean() const;
   Status _ensureCalibrated() const;
   Status _ensureMeasurementReadyForRead();
-  Status _prepareCalibratedMeasurementRead(uint16_t& diagAlert);
+  Status _prepareCalibratedMeasurementRead(uint16_t& diagAlert, uint16_t channels);
+  Status _restartShuntConversion(bool rangeChanged);
   uint32_t _nowMs() const;
   bool _modeSupportsEnergyAccumulation() const;
   bool _modeSupportsChargeAccumulation() const;
   Status _ensureEnergyAccumulatorReadable() const;
   Status _ensureChargeAccumulatorReadable() const;
-  Status _readAndValidateMathDiag(uint16_t& raw);
   Status _validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit) const;
   bool _triggerDeadlineElapsed(uint32_t nowMs) const;
+  uint32_t _triggerUpperBoundMs() const;
   void _markTriggeredConversionStarted();
   void _invalidateTriggeredConversionTiming();
-  void _completeTriggeredConversion();
+  void _confirmConversion();
   void _clearCapturedConversionReadyFlag();
   void _clearCapturedAccumulatorEvidence();
   void _markHardwareDirty(uint8_t reg);
@@ -1308,10 +1389,13 @@ private:
   uint64_t _dirtyRegisterMask = 0;
   Status _hardwareDirtyCause = Status::Ok();
   bool _thresholdsDirty = false;
+  uint16_t _staleScaleChannels = 0;  ///< Retained counts survive teardown and recovery
 
   // Triggered conversion tracking
   bool _trigPending = false;
+  bool _trigReadyMayBeConsumed = false;
   uint32_t _trigStartMs = 0;
+  uint32_t _trigInitialBoundMs = 0;
   DeferredTimeOrigin _deferredTimeOrigin = DeferredTimeOrigin::NONE;
 
   // Accumulator validity tracking

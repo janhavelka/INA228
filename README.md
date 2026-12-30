@@ -115,6 +115,9 @@ take returns `RESULT_NOT_AVAILABLE`. The driver reserves hardware access until
 the result is consumed. Cache-only inspection, result take, `end()` and
 explicit invalidation remain available.
 
+After initialization, check [when measurements are ready](#when-measurements-are-ready)
+before using converted values.
+
 ### Job kinds and declared bounds
 
 After `bind()`, `getJobLimits()` reports the maximum callbacks and device wait
@@ -165,6 +168,14 @@ write, call `invalidateHardwareState(cause)`. Consume any outstanding result,
 then run `startReinitialize()` or `recover()` to restore synchronization.
 `startVerifyConfiguration()` checks an already synchronized device. A
 register mismatch or a failed configuration write requires reinitialization.
+After an inconclusive `DIAG_ALRT` failure, take the failed verification
+result and check driver health. If the driver is `OFFLINE` under
+`LATCH_OFFLINE`, call `recover()` first. In triggered mode this starts a new
+conversion.
+Use `pollMeasurementReady(nowMs, 1, ready)`. An earlier read may have
+confirmed the trigger and cleared `CNVRF`. If the failed read consumed the
+flag, a successful readiness check can release a pending trigger after its
+[upper time bound](docs/reference/ina228-device-reference.md#timing-and-modes).
 
 ### Atomic instantaneous sample
 
@@ -209,12 +220,54 @@ float rounding. Fixed-unit plans use the strict limit.
 Current, power, energy, charge, and power-threshold conversions require valid
 calibration.
 
+When `setAdcRange()` or legacy `setCalibration()` changes the scale, budget
+one extra `ADC_CONFIG` write in continuous modes that include shunt or
+for an unconfirmed shunt trigger. This restarts the conversion and its wait
+even if the chip has finished the one-shot. On write failure, call
+`recover()` to restore the previous settings.
+
+<a id="when-measurements-are-ready"></a>
+
+### When measurements are ready
+
+The chip can keep counts from an earlier range or calibration. After
+`begin()`, `bind()` with `startInitialize()`, `startReinitialize()`,
+`recover()`, a software reset or a range change, shunt voltage, current
+and power need a confirmed new conversion.
+This applies even when initialization or recovery repeats the same settings.
+Changing only the legacy calibration affects current and power.
+Until then, affected reads return `MEASUREMENT_NOT_READY` and leave the
+output unchanged. This includes `readMeasurement()` and `readIntegerSample()`.
+
+- In continuous mode, repeat the read or call
+  `pollMeasurementReady(nowMs, 1, ready)`. The driver checks `CNVRF` in
+  `DIAG_ALRT`. The nominal time for a full conversion is about 3.2 ms by
+  default or 12.7 s at the slowest settings. At the slowest settings, budget
+  12.8 s to cover oscillator tolerance, plus the configured initial delay
+  (TI SLYS021A §6.5, §7.3.4 and Table 7-6).
+- In shutdown, call `triggerConversion(Mode::TRIG_ALL)` and use
+  `pollMeasurementReady()` until ready. Polling alone cannot start the ADC.
+- Without shunt conversion, shunt voltage, current and power stay pending.
+  Shunt conversion alone releases shunt voltage and current. Power and
+  aggregate reads need shunt and bus in the same conversion sequence.
+- Bus voltage and temperature need no scale refresh. The usual wait for a
+  pending trigger still applies.
+
+`readRawSample()` still returns diagnostic counts. While a refresh is pending,
+`convertRawSample()` returns `MEASUREMENT_NOT_READY`. Afterward it returns
+`STALE_RESULT` for a sample marked `scaleStale` or from a different nonzero
+configuration generation. Each instance rejects its own samples from an
+earlier range, calibration or session. It cannot verify the scale of
+caller-staged counts (generation zero) or samples from another instance.
+Discard those counts on scale changes.
+
 ## Accumulator validity
 
 Start a new accumulation epoch with a verified `resetAccumulators()` or
 `startAccumulatorReset()` job after initialization, recovery, a trigger, a
 device reset or a change to range, calibration, conversion mode, timing or
-temperature compensation. Charge requires continuous shunt conversion.
+temperature compensation. Repeating the same legacy calibration also ends
+the epoch. Charge requires continuous shunt conversion.
 Energy also requires bus conversion.
 
 Once the driver observes `ENERGYOF` or `CHARGEOF`, the affected total stays
@@ -289,6 +342,7 @@ The public surface remains complete, but integration code should distinguish:
 - Synchronous calls such as `begin()`, `recover()`, `resetAccumulators()` and
   typed reads can use multiple bounded callbacks in one call.
 - Use `startReset()`, `pollJob()` and `takeJobResult()` for a software reset.
+  See [when measurements are ready](#when-measurements-are-ready).
   The deprecated `softReset()` returns `INVALID_CONFIG` without I2C. Reset
   and scale changes can invalidate alert thresholds. Check
   `SettingsSnapshot::thresholdsDirty` and reapply the required limits.

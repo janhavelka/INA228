@@ -150,22 +150,39 @@ addresses.
 - `TEMP_LIMIT` uses `7.8125 mdegC/LSB`.
 - `PWR_LIMIT` uses `256 * power LSB`.
 
+<a id="timing-and-modes"></a>
+
 ## Timing And Modes
 
 - Conversion times are 50, 84, 150, 280, 540, 1052, 2074, and 4120 us.
 - Averaging choices are 1, 4, 16, 64, 128, 256, 512, and 1024 samples.
 - `CONFIG.CONVDLY` is an 8-bit field in 2 ms steps, for 0 to 510 ms of
   conversion delay.
-- The reset `ADC_CONFIG` value configures continuous bus, shunt, and die
-  temperature conversion.
+- Software reset restores the wide range, `ADC_CONFIG=0xFB68` and
+  `SHUNT_CAL=0x1000` (SLYS021A §7.4.2, p. 18 and Tables 7-5 to 7-7,
+  pp. 22–24). Continuous bus, shunt and temperature conversion can finish
+  before replay. The nominal sequence takes 3156 us at 1x averaging.
 - Shutdown disables ADC conversion while preserving I2C register access.
-- Triggered modes perform one conversion sequence and then power down. The
-  `ADC_CONFIG.MODE` field retains the triggered value; the driver reports that
-  register value as its cached mode and uses `triggeredConversionPending` to
-  distinguish an active conversion from the completed idle state.
+- Triggered modes perform one conversion sequence and then power down.
+  `ADC_CONFIG.MODE` retains the triggered value. The driver reports this
+  cached mode and keeps `triggeredConversionPending` true until it confirms
+  completion, even if the ADC is already idle (§§7.3.4 and 7.4.1).
 - Continuous modes update measurement registers repeatedly.
-- In triggered mode, wait for the computed deadline and confirm `CNVRF` before
-  treating a sample as fresh.
+- In triggered mode, readiness polling normally requires `CNVRF` after the
+  computed deadline. An inconclusive failure of either `DIAG_ALRT` read in
+  a verification job may consume that flag. The configuration stays
+  synchronized. Take the failed result and check driver health. If the
+  driver is `OFFLINE` under `LATCH_OFFLINE`, call `recover()` first.
+  In triggered mode this starts a new conversion.
+- Use `pollMeasurementReady(nowMs, 1, ready)` after verification. An earlier
+  read may have confirmed the trigger and cleared `CNVRF`. If a trigger is
+  still pending after the inconclusive read, a successful poll without
+  `CNVRF` can confirm it at the upper time bound.
+- For this bound, add 60 us of wake-up time to `estimateConversionTimeUs()`.
+  Add 1/64 of that interval, round up to milliseconds and add 1 ms for the
+  whole-ms origin. Use the longer of the bounds at trigger start and at poll
+  time. For a 510 ms delay and three 1052 us conversions at 1x, the bound is
+  523 ms. A new trigger requires `CNVRF` again.
 - The instantaneous-sample job adds `ceil(nominal device interval / 64)` to the
   conversion, conversion-delay, and wake-up interval, rounds to the millisecond
   owner clock, and performs one `DIAG_ALRT` readiness check. This bounded margin
@@ -191,8 +208,9 @@ addresses.
   while overflow/math bits 11:9 are read-only. Typed setters and cooperative
   jobs write only the configuration mask. Raw `writeRegister16()` sends the
   supplied value directly.
-- `DIAG_ALRT.CNVRF` clears when `DIAG_ALRT` is read or when a new triggered
-  conversion starts.
+- Reading `DIAG_ALRT` clears `CNVRF`. Writing `ADC_CONFIG` in a non-shutdown
+  mode restarts conversion and clears `CNVRF`. Selecting shutdown preserves
+  the flag (SLYS021A §7.3.4, p. 14).
 - Latched alert flags clear when `DIAG_ALRT` is read.
 - `ENERGYOF` clears when `ENERGY` is read; `CHARGEOF` clears when `CHARGE` is
   read. Accumulators roll over on overflow. `MATHOF` is a separate latched
@@ -219,6 +237,27 @@ addresses.
   signed; `VBUS`, `POWER`, and `ENERGY` are unsigned.
 - Treat `SHUNT_CAL`, `ADCRANGE`, shunt resistance, maximum expected current, and
   `CURRENT_LSB` as one calibration contract.
+- Output registers retain counts until replacement (SLYS021A §7.3.4, p. 14).
+  The two `VSHUNT` scales differ by a factor of four (Table 7-9, p. 25).
+  For example, `0x07D000` represents 10 mV in the wide range and 2.5 mV
+  in the narrow range. Changing only the legacy calibration affects current
+  and power (§8.1.2, equations 4 and 5, p. 31).
+- Initialization, recovery and reset replay the configuration. Readback
+  cannot establish which settings produced the retained counts. They may
+  come from another session or from conversion at reset defaults. Even a
+  failed write may have reached the chip. The driver marks the counts stale
+  before the first replay write. A read-only configuration check does not
+  restart the ADC. See the
+  [measurement readiness rule](../../README.md#when-measurements-are-ready).
+- After writing `SHUNT_CAL`, a scale change restarts continuous conversion
+  with shunt enabled or an unconfirmed shunt trigger. The trigger wait
+  starts over even if the chip has finished the one-shot.
+  A fresh `CNVRF` for shunt releases `VSHUNT` and `CURRENT`.
+  `POWER` also needs bus conversion in that sequence because it uses the
+  previous current calculation (§7.3.2, p. 13). A flag in shutdown or at
+  the first diagnostic read of a replay cannot prove this. The verification
+  read after a non-shutdown restart can. The instantaneous sample job
+  triggers all channels regardless of the base mode.
 - Prefer fixed-unit calibration input and inspect the planner's selected versus
   effective LSB, quantization, clamping, current-register range, and
   shunt-voltage range. Unsafe plans fail unless explicitly authorized.

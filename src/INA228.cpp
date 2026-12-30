@@ -13,10 +13,15 @@ namespace {
 
 static constexpr Status NOT_INITIALIZED_STATUS =
     Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+static constexpr Status SCALE_NOT_READY = Status::Error(
+    Err::MEASUREMENT_NOT_READY, "Waiting for a new conversion after setup or scale change");
+static constexpr uint16_t CALIBRATED_CHANNELS = CHANNEL_CURRENT_VALID | CHANNEL_POWER_VALID;
+static constexpr uint16_t SCALED_CHANNELS = CHANNEL_SHUNT_VOLTAGE_VALID | CALIBRATED_CHANNELS;
 static constexpr uint32_t RESET_STARTUP_MS =
     (cmd::POR_STARTUP_US + 999U) / 1000U;
 /// Margin above the nominal device-timed interval for the +/-1% oscillator.
 static constexpr uint32_t DEVICE_TIMING_MARGIN_DIVISOR = 64U;
+
 /// Registers a CONFIG.RST software reset restores to their defaults.
 static constexpr uint64_t RESET_TOUCHED_REGISTER_MASK =
     (1ULL << cmd::REG_CONFIG) | (1ULL << cmd::REG_ADC_CONFIG) |
@@ -30,6 +35,12 @@ static constexpr uint16_t ACCUMULATOR_OVERFLOW_BITS =
 static constexpr uint16_t DIAG_EVIDENCE_MASK =
     ACCUMULATOR_OVERFLOW_BITS | cmd::DIAG_MATHOF |
     cmd::DIAG_CLEAR_ON_READ_MASK;
+
+static uint32_t withDeviceTimingMarginUs(uint32_t nominalUs) {
+  const uint32_t marginUs =
+      (nominalUs + DEVICE_TIMING_MARGIN_DIVISOR - 1U) / DEVICE_TIMING_MARGIN_DIVISOR;
+  return nominalUs + marginUs;
+}
 
 /// @brief Wrap-safe "has @p waitMs elapsed since @p startMs" test.
 ///
@@ -102,6 +113,13 @@ static bool modeHasBus(Mode mode) {
 static bool modeHasTemp(Mode mode) {
   const uint8_t m = static_cast<uint8_t>(mode) & 0x07;
   return m == 4 || m == 5 || m == 6 || m == 7;
+}
+
+// SLYS021A 7.3.2. Power needs the new shunt-derived current and a bus conversion.
+static uint16_t refreshedScaleChannels(Mode mode) {
+  if (!modeHasShunt(mode)) return 0;
+  return modeHasBus(mode) ? SCALED_CHANNELS
+                          : CHANNEL_SHUNT_VOLTAGE_VALID | CHANNEL_CURRENT_VALID;
 }
 
 static Status validatePositiveFinite(float value, const char* message) {
@@ -572,7 +590,6 @@ Status INA228::bind(const Config& config) {
   _trigStartMs = 0;
   _accumulationReady = false;
   _accumulatorOverflowMask = 0;
-  _configurationGeneration = 0;
   _accumulatorGeneration = 0;
   _lastOkMs = 0;
   _lastErrorMs = 0;
@@ -601,10 +618,7 @@ uint32_t INA228::_instantaneousSampleWaitUs() const {
   const uint32_t nominalWaitUs = conversionUs +
       static_cast<uint32_t>(_config.convDelayMs2) * 2000U +
       cmd::SHUTDOWN_WAKEUP_US;
-  const uint32_t oscillatorMarginUs =
-      (nominalWaitUs + DEVICE_TIMING_MARGIN_DIVISOR - 1U) /
-      DEVICE_TIMING_MARGIN_DIVISOR;
-  return nominalWaitUs + oscillatorMarginUs;
+  return withDeviceTimingMarginUs(nominalWaitUs);
 }
 
 uint32_t INA228::_instantaneousSampleWaitMs() const {
@@ -817,11 +831,9 @@ Status INA228::_failJob(const Status& status, bool failedSideEffectingTransfer,
   if (_deferredTimeOrigin == DeferredTimeOrigin::JOB_WAIT) {
     _deferredTimeOrigin = DeferredTimeOrigin::NONE;
   }
-  if (verificationJob && failedSideEffectingTransfer &&
-      !invalidatesHardwareState) {
-    // A failed destructive DIAG read may still have consumed CNVRF. Preserve
-    // the verified configuration, but stop claiming a conversion is pending.
-    _invalidateTriggeredConversionTiming();
+  if (verificationJob && failedSideEffectingTransfer && _trigPending) {
+    // Verification may have consumed CNVRF or failed before the ADC finished.
+    _trigReadyMayBeConsumed = true;
   }
   return _finishJob(status, JobState::FAILED, effect, nowMs);
 }
@@ -1071,6 +1083,8 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       return Status{Err::IN_PROGRESS, 0, "Job in progress"};
 
     case JobPhase::WRITE_ADC_SHUTDOWN: {
+      // Replaying the configuration does not replace counts from an earlier scale.
+      _staleScaleChannels |= SCALED_CHANNELS;
       _jobTouchedRegisterMask |= (1ULL << cmd::REG_ADC_CONFIG);
       const uint16_t shutdown = static_cast<uint16_t>(
           _buildAdcConfig() & static_cast<uint16_t>(~cmd::MASK_ADC_MODE));
@@ -1224,6 +1238,8 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       st = readReg16(cmd::REG_DIAG_ALRT, raw16);
       if (!st.ok()) return _failJob(st, true, nowMs);
       _captureDiagAlert(raw16, nowMs);
+      _sampleScratch.raw.configurationGeneration = _configurationGeneration;
+      _sampleScratch.raw.scaleStale = _staleScaleChannels != 0;
       setSampleDiagnostics(_sampleScratch.raw, raw16);
       _sampleScratch.diagnostics = _diagnosticEvents;
       _sampleScratch.capturedAtMs = nowMs;
@@ -1323,6 +1339,8 @@ Status INA228::_pollJobTransfer(uint32_t nowMs) {
       // A failed transfer can still have delivered CONFIG.RST. Raise the
       // advisory before the write so alert-limit loss is never silent.
       _markThresholdsDirty();
+      // Reset counts or a conversion at the default scale can survive replay.
+      _staleScaleChannels |= SCALED_CHANNELS;
       st = writeReg16(cmd::REG_CONFIG, cmd::CONFIG_RST);
       if (!st.ok()) return _failJob(st, true, nowMs);
       _jobHadSuccessfulWrite = true;
@@ -1512,7 +1530,6 @@ void INA228::end() {
   _diagAlertConfigBits = 0;
   _diagAlertSnapshot = DiagAlertSnapshot{};
   _diagnosticEvents = DiagnosticEvents{};
-  _configurationGeneration = 0;
   _accumulatorGeneration = 0;
   _clearCooperativeState();
   _config = Config{};
@@ -1616,7 +1633,7 @@ Status INA228::getDiagAlertSnapshot(DiagAlertSnapshot& out) const {
 
 Status INA228::readMeasurement(Measurement& out) {
   uint16_t diag = 0;
-  Status st = _prepareCalibratedMeasurementRead(diag);
+  Status st = _prepareCalibratedMeasurementRead(diag, SCALED_CHANNELS);
   if (!st.ok()) return st;
 
   Measurement result{};
@@ -1693,6 +1710,9 @@ Status INA228::readRawSample(RawSample& out) {
   }
 
   RawSample result{};
+  // The later diagnostic read may confirm a conversion after counts were read.
+  result.configurationGeneration = _configurationGeneration;
+  result.scaleStale = _staleScaleChannels != 0;
 
   uint32_t raw24 = 0;
   Status st = readReg24(cmd::REG_VSHUNT, raw24);
@@ -1778,7 +1798,7 @@ Status INA228::readPowerSampleRawStep(RawSample& rawOut, IntegerSample& integerO
 
 Status INA228::readIntegerSample(IntegerSample& out) {
   uint16_t diag = 0;
-  Status st = _prepareCalibratedMeasurementRead(diag);
+  Status st = _prepareCalibratedMeasurementRead(diag, SCALED_CHANNELS);
   if (!st.ok()) return st;
 
   RawSample raw{};
@@ -1815,6 +1835,11 @@ Status INA228::convertRawSample(const RawSample& raw, IntegerSample& out) const 
   }
   Status calStatus = _ensureCalibrated();
   if (!calStatus.ok()) return calStatus;
+  if (_staleScaleChannels != 0) return SCALE_NOT_READY;
+  if (raw.scaleStale || (raw.configurationGeneration != 0 &&
+                         raw.configurationGeneration != _configurationGeneration)) {
+    return Status::Error(Err::STALE_RESULT, "Raw counts may use an earlier scale");
+  }
   if (raw.diagAlertValid &&
       (raw.mathOverflow || ((raw.diagAlertRaw & cmd::DIAG_MATHOF) != 0))) {
     return Status::Error(Err::MATH_OVERFLOW,
@@ -1849,6 +1874,17 @@ Status INA228::readShuntVoltage(float& out) {
   Status readyStatus = _ensureMeasurementReadyForRead();
   if (!readyStatus.ok()) {
     return readyStatus;
+  }
+  Status allowed = _ensureNormalI2cAllowed();
+  if (!allowed.ok()) return allowed;
+  if ((_staleScaleChannels & CHANNEL_SHUNT_VOLTAGE_VALID) != 0) {
+    if (!isContinuousMode(_config.mode) || !modeHasShunt(_config.mode)) {
+      return SCALE_NOT_READY;
+    }
+    uint16_t diag = 0;
+    Status st = _readDiagAlertTracked(diag);
+    if (!st.ok()) return st;
+    if ((_staleScaleChannels & CHANNEL_SHUNT_VOLTAGE_VALID) != 0) return SCALE_NOT_READY;
   }
 
   uint32_t raw24 = 0;
@@ -1894,7 +1930,7 @@ Status INA228::readTemperature(float& out) {
 
 Status INA228::readCurrent(float& out) {
   uint16_t diag = 0;
-  Status st = _prepareCalibratedMeasurementRead(diag);
+  Status st = _prepareCalibratedMeasurementRead(diag, CHANNEL_CURRENT_VALID);
   if (!st.ok()) return st;
 
   uint32_t raw24 = 0;
@@ -1910,7 +1946,7 @@ Status INA228::readCurrent(float& out) {
 
 Status INA228::readPower(float& out) {
   uint16_t diag = 0;
-  Status st = _prepareCalibratedMeasurementRead(diag);
+  Status st = _prepareCalibratedMeasurementRead(diag, CHANNEL_POWER_VALID);
   if (!st.ok()) return st;
 
   uint32_t raw24 = 0;
@@ -2012,6 +2048,15 @@ Status INA228::pollConversionReady(uint32_t nowMs, bool& ready) {
   if (!st.ok()) return st;
 
   ready = (diag & cmd::DIAG_CNVRF) != 0;
+  if (_trigPending && _trigReadyMayBeConsumed) {
+    const uint32_t currentBound = _triggerUpperBoundMs();
+    const uint32_t bound = currentBound > _trigInitialBoundMs
+        ? currentBound : _trigInitialBoundMs;
+    if (waitElapsed(nowMs, _trigStartMs, bound)) {
+      _confirmConversion();
+      ready = true;
+    }
+  }
   return Status::Ok();
 }
 
@@ -2029,26 +2074,13 @@ Status INA228::pollMeasurementReady(uint32_t nowMs, uint8_t maxInstructions,
   }
   Status allowed = _ensureNormalI2cAllowed();
   if (!allowed.ok()) return allowed;
+  if (_trigPending || (isContinuousMode(_config.mode) &&
+                       (_staleScaleChannels & refreshedScaleChannels(_config.mode)) != 0)) {
+    return pollConversionReady(nowMs, ready);
+  }
   Status clean = _ensureHardwareClean();
   if (!clean.ok()) return clean;
-  if (_deferredTimeOrigin == DeferredTimeOrigin::TRIGGERED_CONVERSION) {
-    _trigStartMs = nowMs;
-    _deferredTimeOrigin = DeferredTimeOrigin::NONE;
-    return Status::Ok();
-  }
-  if (!_trigPending) {
-    ready = true;
-    return Status::Ok();
-  }
-  if (!_triggerDeadlineElapsed(nowMs)) {
-    return Status::Ok();
-  }
-
-  uint16_t diag = 0;
-  Status st = _readDiagAlertTracked(diag);
-  if (!st.ok()) return st;
-
-  ready = (diag & cmd::DIAG_CNVRF) != 0;
+  ready = true;
   return Status::Ok();
 }
 
@@ -2077,7 +2109,8 @@ Status INA228::setMode(Mode mode) {
     _markTriggeredConversionStarted();
     return Status{Err::IN_PROGRESS, 0, "Conversion started"};
   }
-  _completeTriggeredConversion();
+  _invalidateTriggeredConversionTiming();
+  _invalidateAccumulatorEpoch();
   return Status::Ok();
 }
 
@@ -2210,6 +2243,22 @@ Status INA228::setAveraging(Averaging avg) {
   return st;
 }
 
+Status INA228::_restartShuntConversion(bool rangeChanged) {
+  if (!modeHasShunt(_config.mode) || (!isContinuousMode(_config.mode) && !_trigPending)) {
+    return Status::Ok();
+  }
+  // SLYS021A 7.3.4. Restart any in-flight conversion and discard pre-change CNVRF.
+  Status st = writeReg16(cmd::REG_ADC_CONFIG, _buildAdcConfig());
+  if (!st.ok()) {
+    _markHardwareDirty(cmd::REG_ADC_CONFIG, st);
+    _markHardwareDirty(cmd::REG_SHUNT_CAL, st);
+    if (rangeChanged) _markHardwareDirty(cmd::REG_CONFIG, st);
+  } else if (_trigPending) {
+    _markTriggeredConversionStarted();
+  }
+  return st;
+}
+
 Status INA228::setAdcRange(AdcRange range) {
   if (!_initialized) {
     return NOT_INITIALIZED_STATUS;
@@ -2253,6 +2302,8 @@ Status INA228::setAdcRange(AdcRange range) {
   const uint16_t newConfigReg = _buildConfig();
   _config.adcRange = oldRange;
 
+  // Even a failed write may have reached the device.
+  if (range != oldRange) _staleScaleChannels |= SCALED_CHANNELS;
   Status st = writeReg16(cmd::REG_CONFIG, newConfigReg);
   if (!st.ok()) {
     _markHardwareDirty(cmd::REG_CONFIG, st);
@@ -2269,16 +2320,17 @@ Status INA228::setAdcRange(AdcRange range) {
     return st;
   }
 
+  if (range == oldRange) return st;
+  st = _restartShuntConversion(true);
+  if (!st.ok()) return st;
   _config.adcRange = range;
   _calibrationPlan = newPlan;
   _currentLsb = _usesFixedCalibration ? _plannedCurrentLsbAmps() : legacyCurrentLsb;
   _clearHardwareDirty();
-  if (range != oldRange) {
-    _markThresholdsDirty();
-    ++_configurationGeneration;
-    if (_configurationGeneration == 0) ++_configurationGeneration;
-    _invalidateAccumulatorEpoch();
-  }
+  _markThresholdsDirty();
+  ++_configurationGeneration;
+  if (_configurationGeneration == 0) ++_configurationGeneration;
+  _invalidateAccumulatorEpoch();
   return st;
 }
 
@@ -2310,20 +2362,27 @@ Status INA228::setCalibration(float shuntOhm, float maxCurrentA) {
             "CURRENT_LSB cannot represent maximum current");
   }
 
+  const bool changed = shuntOhm != _config.shuntResistanceOhm ||
+                       maxCurrentA != _config.maxExpectedCurrentA;
+  if (changed) _staleScaleChannels |= CALIBRATED_CHANNELS;
   st = writeReg16(cmd::REG_SHUNT_CAL, newPlan.shuntCal);
   if (!st.ok()) {
     _markHardwareDirty(cmd::REG_SHUNT_CAL, st);
     return st;
   }
 
+  if (changed) {
+    st = _restartShuntConversion(false);
+    if (!st.ok()) return st;
+    ++_configurationGeneration;
+    if (_configurationGeneration == 0) ++_configurationGeneration;
+  }
   _config.shuntResistanceOhm = shuntOhm;
   _config.maxExpectedCurrentA = maxCurrentA;
   _currentLsb = newCurrentLsb;
   _calibrationPlan = newPlan;
   _clearHardwareDirty();
   _markThresholdsDirty();
-  ++_configurationGeneration;
-  if (_configurationGeneration == 0) ++_configurationGeneration;
   _invalidateAccumulatorEpoch();
   return Status::Ok();
 }
@@ -2858,8 +2917,13 @@ void INA228::_captureDiagAlert(uint16_t raw, uint32_t observedAtMs) {
       }
     }
   }
-  if (_trigPending && ((raw & cmd::DIAG_CNVRF) != 0)) {
-    _completeTriggeredConversion();
+  if ((raw & cmd::DIAG_CNVRF) == 0) return;
+  if (_jobPollActive && _jobPhase == JobPhase::SAMPLE_DIAG) {
+    _staleScaleChannels = 0;  // The job always triggers all channels.
+    return;
+  }
+  if (_trigPending || isContinuousMode(_config.mode)) {
+    _confirmConversion();
   }
 }
 
@@ -2991,12 +3055,25 @@ Status INA228::_ensureMeasurementReadyForRead() {
   return Status::Ok();
 }
 
-Status INA228::_prepareCalibratedMeasurementRead(uint16_t& diagAlert) {
+Status INA228::_prepareCalibratedMeasurementRead(uint16_t& diagAlert, uint16_t channels) {
   Status ready = _ensureMeasurementReadyForRead();
   if (!ready.ok()) return ready;
   Status calibrated = _ensureCalibrated();
   if (!calibrated.ok()) return calibrated;
-  return _readAndValidateMathDiag(diagAlert);
+  Status allowed = _ensureNormalI2cAllowed();
+  if (!allowed.ok()) return allowed;
+  if ((_staleScaleChannels & channels) != 0 && !isContinuousMode(_config.mode)) {
+    return SCALE_NOT_READY;
+  }
+  Status st = _readDiagAlertTracked(diagAlert);
+  if (!st.ok()) return st;
+  if ((_staleScaleChannels & channels) != 0) return SCALE_NOT_READY;
+  if ((diagAlert & cmd::DIAG_MATHOF) != 0) {
+    return Status::Error(Err::MATH_OVERFLOW,
+                         "MATHOF latched; trigger conversion or reset accumulators",
+                         static_cast<int32_t>(diagAlert & DIAG_EVIDENCE_MASK));
+  }
+  return Status::Ok();
 }
 
 Status INA228::_ensureHardwareClean() const {
@@ -3030,6 +3107,12 @@ Status INA228::_ensureCalibrated() const {
 bool INA228::_triggerDeadlineElapsed(uint32_t nowMs) const {
   return _deferredTimeOrigin != DeferredTimeOrigin::TRIGGERED_CONVERSION &&
          waitElapsed(nowMs, _trigStartMs, estimateConversionTimeMs());
+}
+
+uint32_t INA228::_triggerUpperBoundMs() const {
+  const uint32_t us = withDeviceTimingMarginUs(estimateConversionTimeUs() +
+                                               cmd::SHUTDOWN_WAKEUP_US);
+  return (us + 999U) / 1000U + 1U;  // The post-write origin has whole-ms precision.
 }
 
 bool INA228::_modeSupportsEnergyAccumulation() const {
@@ -3069,20 +3152,6 @@ Status INA228::_ensureChargeAccumulatorReadable() const {
   return Status::Ok();
 }
 
-Status INA228::_readAndValidateMathDiag(uint16_t& raw) {
-  raw = 0;
-  Status st = _readDiagAlertTracked(raw);
-  if (!st.ok()) {
-    return st;
-  }
-  if ((raw & cmd::DIAG_MATHOF) != 0) {
-    return Status::Error(Err::MATH_OVERFLOW,
-                         "MATHOF latched; trigger conversion or reset accumulators",
-                         static_cast<int32_t>(raw & DIAG_EVIDENCE_MASK));
-  }
-  return Status::Ok();
-}
-
 Status INA228::_validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit) const {
   if ((raw & cmd::DIAG_MATHOF) != 0) {
     return Status::Error(Err::MATH_OVERFLOW,
@@ -3102,6 +3171,8 @@ Status INA228::_validateAccumulatorDiag(uint16_t raw, uint16_t overflowBit) cons
 void INA228::_markTriggeredConversionStarted() {
   _invalidateAccumulatorEpoch();
   _trigPending = true;
+  _trigReadyMayBeConsumed = false;
+  _trigInitialBoundMs = _triggerUpperBoundMs();
   _trigStartMs = 0;
   _armPostWriteTimeOrigin(DeferredTimeOrigin::TRIGGERED_CONVERSION);
   _clearCapturedConversionReadyFlag();
@@ -3115,9 +3186,16 @@ void INA228::_invalidateTriggeredConversionTiming() {
   }
 }
 
-void INA228::_completeTriggeredConversion() {
-  _invalidateTriggeredConversionTiming();
-  _invalidateAccumulatorEpoch();
+void INA228::_confirmConversion() {
+  // During recovery, only VERIFY_DIAG follows the ADC_CONFIG restart.
+  const bool afterRestart = _jobPollActive && _jobPhase == JobPhase::VERIFY_DIAG;
+  if (_hardwareState == HardwareState::SYNCHRONIZED || afterRestart) {
+    _staleScaleChannels &= ~refreshedScaleChannels(_config.mode);
+  }
+  if (_trigPending) {
+    _invalidateTriggeredConversionTiming();
+    _invalidateAccumulatorEpoch();
+  }
 }
 
 void INA228::_clearCapturedConversionReadyFlag() {

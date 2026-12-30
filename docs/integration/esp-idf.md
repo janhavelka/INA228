@@ -95,10 +95,16 @@ plus callback/scheduling allowance fits that deadline. Progress does not renew
 the deadline. On expiry call `timeoutJob()`; on cancellation call `cancelJob()`.
 Both are idempotent and perform no I2C.
 
-The `config.nowMs` hook and every explicit `nowMs` passed to the library must
-come from the same wrap-safe monotonic millisecond domain. For a trigger or
-reset write, the library samples the hook only after the successful blocking
-transport callback returns. If the hook is omitted, the next timestamped owner
+Use one wrap-safe monotonic clock for `config.nowMs` and every timestamp
+passed to `pollJob()`, `tick()`, `pollConversionReady()`, `pollMeasurementReady()`
+and their wrappers, even when the hook is omitted. Use
+`static_cast<uint32_t>(esp_timer_get_time() / 1000)` so the clock advances in
+1 ms steps. Polls may be farther apart. At the ESP-IDF default of 100 Hz,
+a clock derived from the FreeRTOS tick jumps by 10 ms at each tick boundary.
+Crossing that boundary can end a conversion wait too early.
+
+The wait after a trigger or reset write starts at the hook time sampled after
+the transport callback succeeds. Without the hook, the next timestamped owner
 activation establishes the post-write origin without I2C, then the complete
 unchanged device wait elapses. This adds one bus-silent activation; it does not
 change transfer budgets, device wait durations, or retries. With no hook,
@@ -113,6 +119,21 @@ side-effecting transfer. `INDETERMINATE` also covers a destructive
 `DIAG_ALRT` read that may have consumed evidence before its callback failed.
 Reconcile through `invalidateHardwareState()` and verified
 reinitialization/readback under application policy.
+
+After initialization or recovery, the first converted read can return
+`MEASUREMENT_NOT_READY`. In continuous mode, try the read again on a later
+activation. For shutdown and partial modes, follow the
+[measurement readiness rule](../../README.md#when-measurements-are-ready).
+
+If either `DIAG_ALRT` read in `startVerifyConfiguration()` fails inconclusively,
+the driver keeps synchronization. Take the failed result and check driver
+health. If the driver is `OFFLINE` under `LATCH_OFFLINE`, call `recover()` first.
+In triggered mode this starts a new conversion. Use
+`pollMeasurementReady(nowMs, 1, ready)` because an earlier verification read
+may have confirmed the trigger and cleared `CNVRF`. A successful readiness
+read completes a pending trigger on `CNVRF` or, if the flag was lost, after the
+[upper time bound](../reference/ina228-device-reference.md#timing-and-modes).
+This does not recover lost diagnostic evidence.
 
 For a one-shot measurement use `startInstantaneousSample()` from shutdown
 or a continuous base mode. Check job success and `validChannels` before using
